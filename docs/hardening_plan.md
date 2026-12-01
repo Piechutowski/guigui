@@ -1,0 +1,139 @@
+# Hardening plan
+
+What has been done to harden Guigui in this fork, and the steps that
+come next, in order. The rules the work follows are in
+[`hardening.md`](hardening.md). A step that lands moves from Next to
+Done in the commit that lands it.
+
+## Done
+
+| Date | Step | What it left behind |
+|---|---|---|
+| 2026-12-01 | Spike: scripted input | [`spikes/input_injection.md`](spikes/input_injection.md). Untouched Guigui can be driven by scripted input through Ebitengine's `exp/vmhost`, with the same frames on every run. |
+| 2026-12-01 | Level with upstream | A merge of upstream main at `00a8a2c`, 491 commits. The fork differs from upstream only by what this page lists. |
+| 2026-12-01 | The contract | [`hardening.md`](hardening.md), and one line in `AGENTS.md` that points to it. |
+| 2026-12-01 | Baseline | The counts in hardening/baseline, and the verification bar passing on the merged tree. |
+
+That is all of it. The fork holds no hardening code yet: no assertion,
+no test, no analyzer and no simulator has been added, and no bug has
+been confirmed. Every lead is still only a lead.
+
+## Next
+
+In this order. Each step says what done means.
+
+### Survey of the code
+
+Running on 2026-12-01. Nine readers, one per subsystem, each read their
+files in full without running anything, and write down the state that
+changes, the invariants the code relies on, the hot paths, the pure
+functions worth fuzzing, and the places that look wrong. A tenth reader
+then looks for what the nine missed. Seven of the nine have reported.
+
+Done means `docs/survey.md` holds the map and `bugs/leads.md` holds the
+places that look wrong, both written from the readers' reports.
+
+### Leads into reproductions
+
+The survey left a list of places that look wrong. This step finds out
+which of them are bugs. It comes first because it gives the maintainer
+the first issues to file, and because it builds the `bugs/` layout on
+real cases instead of imagined ones.
+
+For each lead, starting with the high-confidence ones: read the code it
+names, write the smallest program that shows the failure against plain
+upstream, and run it. A lead that reproduces is then attacked by a
+second reader whose only job is to show it is not a bug: the behaviour
+is intended, a documented precondition was broken, or the public API
+cannot reach it.
+
+Done means every high-confidence lead is either a bug in `bugs/<name>/`
+with its issue text and a reproduction that fails on upstream, or
+struck from the list with the reason. The medium ones follow, ordered
+by how easily an ordinary app reaches them.
+
+### The bug ledger and its test
+
+`bugs/ledger.md` holds every bug and its state, and a Go test builds
+and runs every reproduction and compares the outcome with the ledger
+(hardening/bugs-and-reproductions).
+
+Done means the test passes exactly when the bugs the ledger holds as
+unsolved reproduce, it fails in both directions when made to, and it
+has joined the verification bar.
+
+### Fuzz and property tests on the pure code
+
+The repository has no fuzz target today. The survey lists the pure
+functions, the ones that take values and return values without touching
+Ebitengine. They are the cheapest place to find bugs. The first
+targets:
+
+- the piece table, against a plain string that receives the same edits;
+- text positions: from a byte offset to a pixel and back;
+- the line offset table, against one computed again from scratch;
+- grapheme and word boundaries: for any bytes, valid UTF-8 or not, they
+  terminate, move forward and land on a rune boundary;
+- style runs and the HTML parser: written out and read back;
+- `LinearLayout`: for any item sizes, no panic, no negative size, every
+  child inside its parent, and `Measure` agreeing with what
+  `LayoutWidgets` hands out;
+- number input: parsing, clamping and stepping at the limits of the
+  types.
+
+Done means each target exists, carries `not checked`, has run for a
+fixed time, and keeps its crashers as seeds. Every failure is a lead or
+a bug.
+
+### The simulator, first version
+
+A host library on `exp/vmhost` in `internal/hardening/simulation/`. The
+first guest is the `gallery` example, unmodified, since it holds most
+widgets. A seed chooses a stream of moves, clicks, drags, wheel turns,
+key presses, typed text and window resizes. A run fails when the guest
+panics or stops answering.
+
+Done means `go test` runs a fixed number of seeds in under a minute as
+part of the bar, a failing seed prints itself and replays the same
+failure, and one seed can be run against upstream and against the fork
+and their frames compared.
+
+### First assertions
+
+The widget tree and the app loop come first, because every widget rests
+on them: the invariants the survey marks `implicit` for the root
+package. Each assertion carries `not checked`. They run under
+upstream's tests, the examples and the simulator.
+
+Done means those assertions are in, the bar passes, and each one that
+fired is either a bug with a reproduction or an invariant that was
+stated wrongly and has been corrected.
+
+## Later
+
+One line each, in rough order. A step gets its own section here when it
+moves up to Next.
+
+- Analyzers and the debt ledger: unbounded loops, recursion, narrowing
+  conversions, function length, a missing cost note, and the count of
+  `not checked` marks.
+- Assertions for the rest, package by package: layout, text, lists and
+  scrolling, popups, controls.
+- Reference models for the widgets with real logic: a text input
+  against a plain string editor, a list against a slice and an index.
+- Cost notes on every function, and the tool that carries them through
+  a sync.
+- Performance: allocation budgets per tick and per frame, an idle app
+  that does nothing, and each cost note checked by timing at growing
+  sizes.
+- Simulator oracles: a partial redraw equal to a full one, an idle app
+  that draws nothing, events left out at random per seed, a failing
+  seed shrunk to a short one, and a check that interesting states were
+  reached.
+- The race detector, for the six `go` statements in `clipboard` and
+  `ebitenginewidget`.
+- Mutation testing: break the code on purpose and see that a test
+  notices.
+- Continuous runs: a short simulation on every push, a long one on a
+  schedule, and frame times compared with upstream at every sync.
+- VeGo on the integer kernels, once the tool is at hand.

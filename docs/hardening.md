@@ -6,9 +6,10 @@ find Guigui's bugs, from the trivial to the unlikely, and to keep them
 found: with assertions, static checks, fuzz and property tests, and a
 deterministic simulator, in the manner of TigerBeetle and of NASA's
 Power of Ten. This page is the fork's contract. It says what the fork
-may do, how it stays level with upstream, and what is built and what is
-next. It is kept true: a change that makes a line here wrong fixes the
-line in the same commit.
+may do, how it stays level with upstream, and how each kind of check
+works. What is built and what comes next is in
+[`hardening_plan.md`](hardening_plan.md). Both are kept true: a change
+that makes a line wrong fixes the line in the same commit.
 
 ## Checks, never behaviour
 
@@ -30,14 +31,54 @@ A sync is one merge commit followed by the whole verification bar. A
 conflict is resolved in favour of upstream's code, and the fork's check
 is then put back around it.
 
-To keep conflicts rare, the fork prefers new files to edited ones:
+To keep conflicts rare, the fork prefers new files to edited ones
+(hardening/where-things-live):
 
-- its documents live in `docs/`, its tools in `internal/hardening/`,
-  and its tests in new `_test.go` files beside the code they test;
 - an edit inside an upstream file is one inserted line where it can be:
   an assertion at a function's entry or exit, or a cost note;
 - upstream's comments, names and formatting are left exactly as they
   are.
+
+## Where things live
+
+Everything the fork adds has a place that says what it is.
+
+| Place | Holds |
+|---|---|
+| `docs/` | this contract, the plan, the survey, the spike records |
+| `bugs/` | one directory per bug that upstream has not solved, the ledger, and the leads |
+| `internal/hardening/regression/` | one test per bug upstream has solved |
+| `internal/hardening/simulation/` | the simulator: the host, the guest apps, the seeds |
+| `internal/hardening/property/` | property tests through the public API |
+| `internal/hardening/fuzz/` | fuzz targets through the public API |
+| `internal/hardening/benchmark/` | benchmarks and allocation budgets |
+| `internal/hardening/vet/` | the fork's analyzers |
+
+Go lets only a test in a package's own directory reach its unexported
+code, and lets only code under `basicwidget/` import
+`basicwidget/internal/`. A test that needs either sits beside the code
+it tests, and its file name says its kind: `_fuzz_test.go`,
+`_property_test.go`, `_regression_test.go` or `_benchmark_test.go`.
+Upstream's own tests keep their names, so a test file without one of
+these endings is upstream's.
+
+## Not checked
+
+Every assertion, invariant and check the agent writes carries the words
+`not checked` until the maintainer has read it:
+
+```go
+assert.That(index < len(items), "index must be in range") // not checked
+```
+
+On a line that asserts, the words are a comment at its end. On a
+function that exists to check, such as an `invariants` method, a test,
+a fuzz target or an analyzer's rule, they are a comment on the line
+above it. The maintainer removes the words from a line after reading
+it, improved or left as it was. So what still carries them is the
+agent's alone and unreviewed, and what does not is the maintainer's.
+The agent never removes them, and a count of them is part of the
+baseline.
 
 ## Style
 
@@ -45,7 +86,9 @@ Code the fork writes follows Volt style
 (`docs/VOLT_STYLE.md` and `docs/assert.md` of
 [Piechutowski/volt](https://github.com/Piechutowski/volt)), with
 `volt/assert` for assertions and `volt/checked` for arithmetic that
-could wrap. Upstream's code keeps upstream's style. Everything the fork
+could wrap. `volt/assert` imports `net/http` from the standard library,
+which every app built from the fork then links; the maintainer accepts
+that. Upstream's code keeps upstream's style. Everything the fork
 writes is Go: tests, tools, the simulator and the programs that
 reproduce bugs.
 
@@ -80,26 +123,41 @@ line above it:
   and agrees. Nobody else sets it.
 
 A note is a claim, and an unmeasured, unvalidated one is only an
-estimate. The notes are the only comments the fork adds to code.
+estimate. The notes and the words `not checked` are the only comments
+the fork adds to code.
 
 ## Bugs and reproductions
 
-Each bug lives in `bugs/`, in a directory of its own, with:
+A finding moves through these states, and `bugs/ledger.md` records
+where each one is:
 
-- a page that is the issue text, ready to file: what happens, what
-  should happen, the upstream commit, and how to run the reproduction;
-- a minimal program that shows the bug against plain upstream, with no
-  dependency on this fork or on Volt. A bug that needs input is a small
-  app and a host script that drives it.
+| State | What exists |
+|---|---|
+| lead | a line in `bugs/leads.md`: a place that looks wrong, not yet shown to be |
+| reproduced | a directory `bugs/<name>/` with the issue text and a minimal program that fails on plain upstream |
+| filed | the same, with the link to the upstream issue the maintainer opened |
+| accepted | the same, once upstream agrees it is a bug |
+| solved | the fix arrived with a sync: the directory leaves `bugs/` and its check becomes a test in `internal/hardening/regression/` |
+| rejected | the directory is removed, and the ledger keeps the reason |
 
-Because the fork does not fix bugs, an open bug still reproduces here.
-A ledger lists the open ones, and a test runs every reproduction: the
-suite passes only when exactly the ledger's bugs reproduce. A bug that
-stops reproducing after a sync fails the test until it is moved to
-closed, and it stays as a regression test from then on.
+A bug's directory holds:
 
-A finding becomes a bug only with a reproduction that fails on
-upstream. Until then it is a lead.
+- `README.md`, the issue text ready to file: what happens, what should
+  happen, the upstream commit, and how to run the reproduction;
+- `repro/`, a minimal program that shows the bug against plain
+  upstream, as a Go module of its own with no dependency on this fork
+  or on Volt. A bug that needs input is a small app and a host script
+  that drives it.
+
+Because the fork does not fix bugs, a bug that upstream has not solved
+still reproduces here. A test runs every reproduction: the suite passes
+only when exactly the bugs the ledger holds as unsolved reproduce. One
+that stops reproducing after a sync fails the test until it is moved to
+solved, and from then on its regression test must pass forever.
+
+A lead becomes a bug only with a reproduction that fails on upstream.
+A lead that cannot be reproduced is struck from the list with the
+reason.
 
 ## The simulator
 
@@ -176,32 +234,17 @@ Measured on 2026-12-01 at upstream `00a8a2c`, over the Go code outside
 | Test functions | 275, in 52 files |
 | Fuzz targets | 0 |
 | Benchmarks | 1, in an example |
+| Assertions and checks marked `not checked` | 0, none written yet |
 
 The bar above passes on this commit: build, vet, errcheck, gofmt and
 the tests of 13 packages.
 
-## Roadmap
+## What is done and what is next
 
-The sections above are the rules. This one says what exists. A step's
-status changes in the commit that lands it.
-
-| Step | Status |
-|---|---|
-| The contract, this page | done |
-| Level with upstream | done, 2026-12-01 at `00a8a2c` |
-| Spike: scripted input | done |
-| Baseline | done |
-| Survey of the current code: state, invariants, leads, hot paths | in progress |
-| Bug pipeline: the `bugs/` layout, the ledger and its test | next |
-| Fuzz and property tests on the pure code | next |
-| Simulator: host library, first guest, seeded input, crash detection | next |
-| Analyzers and the debt ledger | later |
-| Assertions, package by package | later |
-| Cost notes, and the tool that carries them through a sync | later |
-| Performance budgets and measured complexity | later |
-| Simulator: oracles, comparison with upstream, shrinking a failing seed | later |
-| Continuous runs: short on every push, long on a schedule | later |
-| VeGo on the integer kernels | later, waits for the tool |
+The sections above are the rules, and most of what they describe is not
+built yet. [`hardening_plan.md`](hardening_plan.md) says what exists
+today and which steps come next, in order. It changes in the commit
+that lands a step.
 
 ## Open decisions
 
@@ -209,9 +252,6 @@ These are the maintainer's.
 
 - **Where VeGo comes from.** The paper names no download location for
   `vegop`.
-- **What `volt/assert` costs an app.** The package imports `net/http`
-  for `assert.Crash`, so every Guigui app built from the fork would link
-  it. The size is measured before the first assertion lands.
 - **How cost notes survive a sync.** A note sits next to a line upstream
   may change. A tool can keep the notes in a ledger, strip them before a
   merge and write them back after it.
