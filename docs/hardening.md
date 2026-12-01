@@ -144,16 +144,30 @@ A bug's directory holds:
 
 - `README.md`, the issue text ready to file: what happens, what should
   happen, the upstream commit, and how to run the reproduction;
-- `repro/`, a minimal program that shows the bug against plain
-  upstream, as a Go module of its own with no dependency on this fork
-  or on Volt. A bug that needs input is a small app and a host script
-  that drives it.
+- `repro/`, the smallest thing that shows the bug against plain
+  upstream, with no dependency on this fork or on Volt. It has one of
+  two forms. A **program** is a Go module of its own, pinned to the
+  upstream commit the bug was found at, and run with `go run .`; a bug
+  that needs a window opens one, and a bug that needs input is a small
+  app and a host that drives it. A **test** is for code that Go lets
+  nothing outside its package reach: one test file, whose tests start
+  with `TestRepro`, to be placed in that package and run with
+  `go test`.
+
+A reproduction exits with a failure status and prints its signature
+when the bug shows, and exits with success when it does not. A panic is
+left to panic, a wrong result prints what it got and what is right, and
+a hang is caught by the reproduction's own timer.
 
 Because the fork does not fix bugs, a bug that upstream has not solved
-still reproduces here. A test runs every reproduction: the suite passes
-only when exactly the bugs the ledger holds as unsolved reproduce. One
-that stops reproducing after a sync fails the test until it is moved to
-solved, and from then on its regression test must pass forever.
+still reproduces here. `bugs/ledger_test.go` runs every reproduction
+against the tree as it stands, not against the pinned commit: a program
+through a Go workspace, a test through Go's overlay, and neither writes
+to the tree. The suite passes only when exactly the bugs the ledger
+holds as unsolved reproduce. One that stops reproducing after a sync
+fails the test until it is moved to solved, and from then on its
+regression test must pass forever. The same test holds each page to the
+code beside it, byte for byte.
 
 A lead becomes a bug only with a reproduction that fails on upstream.
 A lead that cannot be reproduced is struck from the list with the
@@ -234,7 +248,7 @@ Measured on 2026-12-01 at upstream `00a8a2c`, over the Go code outside
 | Test functions | 275, in 52 files |
 | Fuzz targets | 0 |
 | Benchmarks | 1, in an example |
-| Assertions and checks marked `not checked` | 0, none written yet |
+| Assertions and checks marked `not checked` | 0 in Guigui's own code; `bugs/ledger_test.go` carries the first ones |
 
 The bar above passes on this commit: build, vet, errcheck, gofmt and
 the tests of 13 packages.

@@ -3,6 +3,7 @@ module github.com/guigui-gui/guigui
 go 1.27.0
 
 require (
+	github.com/Piechutowski/volt v0.0.0-20261121093841-9d9259144273
 	github.com/ebitengine/purego v0.11.3
 	github.com/go-text/typesetting v0.3.5
 	github.com/hajimehoshi/dialog v0.0.0-20260703050910-dfca0e7cf198

@@ -13,54 +13,39 @@ Done in the commit that lands it.
 | 2026-12-01 | Level with upstream | A merge of upstream main at `00a8a2c`, 491 commits. The fork differs from upstream only by what this page lists. |
 | 2026-12-01 | The contract | [`hardening.md`](hardening.md), and one line in `AGENTS.md` that points to it. |
 | 2026-12-01 | Baseline | The counts in hardening/baseline, and the verification bar passing on the merged tree. |
+| 2026-12-01 | Survey of the code | [`survey.md`](survey.md), the map of state, invariants, hot paths and pure functions by subsystem, and [`../bugs/leads.md`](../bugs/leads.md), 169 places that look wrong: 24 of high confidence, 71 medium, 74 low. Ten readers, none of whom ran anything. |
+| 2026-12-01 | The bug ledger and its test | [`../bugs/ledger.md`](../bugs/ledger.md) and `bugs/ledger_test.go`, which runs every reproduction against the tree as it stands. It was made to fail in each direction before it was trusted: a wrong signature, a bug that is gone, a directory the ledger does not know, a page that differs from its code, and a test that does not run. It added the fork's first dependency, `github.com/Piechutowski/volt`. |
 
-That is all of it. The fork holds no hardening code yet: no assertion,
-no test, no analyzer and no simulator has been added, and no bug has
-been confirmed. Every lead is still only a lead.
+The fork still holds no assertion, analyzer or simulator, and Guigui's
+own code is unchanged. The only Go the fork has added is the ledger
+test.
 
 ## Next
 
 In this order. Each step says what done means.
 
-### Survey of the code
-
-Running on 2026-12-01. Nine readers, one per subsystem, each read their
-files in full without running anything, and write down the state that
-changes, the invariants the code relies on, the hot paths, the pure
-functions worth fuzzing, and the places that look wrong. A tenth reader
-then looks for what the nine missed. Seven of the nine have reported.
-
-Done means `docs/survey.md` holds the map and `bugs/leads.md` holds the
-places that look wrong, both written from the readers' reports.
-
 ### Leads into reproductions
 
-The survey left a list of places that look wrong. This step finds out
-which of them are bugs. It comes first because it gives the maintainer
-the first issues to file, and because it builds the `bugs/` layout on
-real cases instead of imagined ones.
+In progress. The survey left a list of places that look wrong. This
+step finds out which of them are bugs. It comes first because it gives
+the maintainer the first issues to file, and because it builds the
+`bugs/` layout on real cases instead of imagined ones. The first one,
+`linear_layout_measure_flexible_zero`, was done by hand to settle the
+layout.
 
 For each lead, starting with the high-confidence ones: read the code it
 names, write the smallest program that shows the failure against plain
-upstream, and run it. A lead that reproduces is then attacked by a
-second reader whose only job is to show it is not a bug: the behaviour
-is intended, a documented precondition was broken, or the public API
-cannot reach it.
+upstream, and run it. A lead that reproduces is then attacked twice. A
+second reader runs it again and checks that it fails every time and for
+the reason its page gives. A third argues as upstream's maintainer that
+it is not a bug: the behaviour is intended, a documented precondition
+was broken, or the public API cannot reach it. Only then does it enter
+`bugs/`, where the ledger test runs it once more.
 
 Done means every high-confidence lead is either a bug in `bugs/<name>/`
 with its issue text and a reproduction that fails on upstream, or
 struck from the list with the reason. The medium ones follow, ordered
 by how easily an ordinary app reaches them.
-
-### The bug ledger and its test
-
-`bugs/ledger.md` holds every bug and its state, and a Go test builds
-and runs every reproduction and compares the outcome with the ledger
-(hardening/bugs-and-reproductions).
-
-Done means the test passes exactly when the bugs the ledger holds as
-unsolved reproduce, it fails in both directions when made to, and it
-has joined the verification bar.
 
 ### Fuzz and property tests on the pure code
 
