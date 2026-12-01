@@ -70,6 +70,22 @@ Done means each target exists, carries `not checked`, has run for a
 fixed time, and keeps its crashers as seeds. Every failure is a lead or
 a bug.
 
+Started. The first target is in:
+`basicwidget/internal/piecetable/piecetable_fuzz_test.go` drives the
+piece table with random edits, undo, redo and resets, and compares it
+after every step with a plain string that received the same edits. In
+its first minute it found two failures: the panic in `FindLineBounds`
+that the survey had already listed, and a new one, a redo that returns
+a selection past the end of the text after an IME composition gets
+shorter. With both set aside it ran clean for 150 seconds.
+
+A failure that is a bug upstream has not solved cannot stay as a
+failing seed, since the fork does not fix bugs and the bar must pass.
+So the target steps around it, and says so by naming the bug through a
+constant in `internal/hardening/knownbugs`. When the bug is solved the
+constant is deleted, the code that stepped around it no longer
+compiles, and the full check comes back.
+
 ### The simulator, first version
 
 A host library on `exp/vmhost` in `internal/hardening/simulation/`. The
