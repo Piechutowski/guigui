@@ -17,10 +17,10 @@ import (
 )
 
 const (
-	ledgerPath          = "ledger.md"
-	ledgerHeader        = "| Name | State | Shows as | Signature | Form | Needs | Upstream issue | Note |"
-	ledgerRule          = "|---|---|---|---|---|---|---|---|"
-	ledgerCellCount     = 8
+	ledgerPath   = "ledger.md"
+	ledgerHeader = "| Name | State | Shows as | Class | Reach | Signature | Form | Needs | Upstream issue | Note |"
+	ledgerRule   = "|---|---|---|---|---|---|---|---|---|---|"
+
 	ledgerBugCountMax   = 4096
 	reproBuildTimeout   = 15 * time.Minute
 	reproRunTimeout     = 3 * time.Minute
@@ -33,6 +33,25 @@ const (
 	reproTestPattern    = "^TestRepro"
 	noTestsMarker       = "no tests to run"
 )
+
+const (
+	cellName = iota
+	cellState
+	cellShowsAs
+	cellClass
+	cellReach
+	cellSignature
+	cellForm
+	cellNeeds
+	cellIssue
+	cellNote
+
+	ledgerCellCount
+)
+
+var classNames = [...]string{"bug", "robustness"}
+
+var reachNames = [...]string{"every app", "some apps", "contrived"}
 
 type bugState uint8
 
@@ -52,6 +71,8 @@ type bug struct {
 	name             string
 	state            bugState
 	showsAs          string
+	class            string
+	reach            string
 	signature        string
 	packageDirectory string
 	needsDisplay     bool
@@ -134,30 +155,39 @@ func ledgerRowParse(row string) (bug, error) {
 	if len(cells) != ledgerCellCount {
 		return bug{}, fmt.Errorf("row has %d cells, want %d: %q", len(cells), ledgerCellCount, row)
 	}
-	state, ok := bugStateParse(cells[1])
+	state, ok := bugStateParse(cells[cellState])
 	if !ok {
-		return bug{}, fmt.Errorf("unknown state %q in row %q", cells[1], row)
+		return bug{}, fmt.Errorf("unknown state %q in row %q", cells[cellState], row)
 	}
-	packageDirectory, ok := formParse(cells[4])
+	packageDirectory, ok := formParse(cells[cellForm])
 	if !ok {
 		return bug{}, fmt.Errorf("form %q in row %q is neither %q nor %q and a package directory",
-			cells[4], row, formProgram, formTestPrefix)
+			cells[cellForm], row, formProgram, formTestPrefix)
 	}
 	parsed := bug{
-		name:             cells[0],
+		name:             cells[cellName],
 		state:            state,
-		showsAs:          cells[2],
-		signature:        cells[3],
+		showsAs:          cells[cellShowsAs],
+		class:            cells[cellClass],
+		reach:            cells[cellReach],
+		signature:        cells[cellSignature],
 		packageDirectory: packageDirectory,
-		needsDisplay:     cells[5] == needsDisplay,
-		issue:            cells[6],
-		note:             cells[7],
+		needsDisplay:     cells[cellNeeds] == needsDisplay,
+		issue:            cells[cellIssue],
+		note:             cells[cellNote],
 	}
 	if !bugNameValid(parsed.name) {
 		return bug{}, fmt.Errorf("name %q is not lowercase snake case", parsed.name)
 	}
-	if cells[5] != needsNothing && cells[5] != needsDisplay {
-		return bug{}, fmt.Errorf("bug %s needs %q, want %q or %q", parsed.name, cells[5], needsNothing, needsDisplay)
+	if !slices.Contains(classNames[:], parsed.class) {
+		return bug{}, fmt.Errorf("bug %s has class %q, want one of %q", parsed.name, parsed.class, classNames)
+	}
+	if !slices.Contains(reachNames[:], parsed.reach) {
+		return bug{}, fmt.Errorf("bug %s has reach %q, want one of %q", parsed.name, parsed.reach, reachNames)
+	}
+	if cells[cellNeeds] != needsNothing && cells[cellNeeds] != needsDisplay {
+		return bug{}, fmt.Errorf("bug %s needs %q, want %q or %q",
+			parsed.name, cells[cellNeeds], needsNothing, needsDisplay)
 	}
 	if parsed.state.unsolved() && (parsed.signature == "" || parsed.signature == "-") {
 		return bug{}, fmt.Errorf("bug %s is unsolved and has no signature", parsed.name)
@@ -414,13 +444,35 @@ func reproBuild(t *testing.T, forkRoot string, reproDirectory string) (string, s
 	return binary, workFile
 }
 
+func rowValid() [ledgerCellCount]string {
+	var cells [ledgerCellCount]string
+	cells[cellName] = "a"
+	cells[cellState] = "reproduced"
+	cells[cellShowsAs] = "panic"
+	cells[cellClass] = "bug"
+	cells[cellReach] = "some apps"
+	cells[cellSignature] = "x"
+	cells[cellForm] = formProgram
+	cells[cellNeeds] = needsNothing
+	cells[cellIssue] = "-"
+	cells[cellNote] = "-"
+	return cells
+}
+
+func rowBuild(cells [ledgerCellCount]string) string {
+	return "| " + strings.Join(cells[:], " | ") + " |\n"
+}
+
 // not checked
 func TestLedgerParseAcceptsAWellFormedLedger(t *testing.T) {
+	first := rowValid()
+	first[cellName], first[cellSignature] = "first_bug", "divide by zero"
+	second := rowValid()
+	second[cellName], second[cellState], second[cellSignature] = "second_bug", "solved", "-"
+	second[cellForm], second[cellNeeds] = "test basicwidget/internal/chunk", "display"
+	second[cellIssue], second[cellNote] = "https://example.org/1", "fixed"
 	text := "# Ledger\n\n" + ledgerHeader + "\n" + ledgerRule + "\n" +
-		"| first_bug | reproduced | panic | divide by zero | program | - | - | - |\n" +
-		"| second_bug | solved | wrong result | - | test basicwidget/internal/chunk | display | " +
-		"https://example.org/1 | fixed |\n" +
-		"\ntrailing text\n"
+		rowBuild(first) + rowBuild(second) + "\ntrailing text\n"
 	bugs, err := ledgerParse(text)
 	if err != nil {
 		t.Fatal(err)
@@ -442,27 +494,34 @@ func TestLedgerParseAcceptsAWellFormedLedger(t *testing.T) {
 // not checked
 func TestLedgerParseRejectsMalformedLedgers(t *testing.T) {
 	head := ledgerHeader + "\n" + ledgerRule + "\n"
-	row := "| a | reproduced | panic | x | program | - | - | - |\n"
+	row := rowBuild(rowValid())
 	if bugs, err := ledgerParse(head + row); err != nil || len(bugs) != 1 {
 		t.Fatalf("the row the cases are built from must parse: %d bugs, %v", len(bugs), err)
+	}
+	changed := func(cell int, value string) string {
+		cells := rowValid()
+		cells[cell] = value
+		return head + rowBuild(cells)
 	}
 	cases := map[string]string{
 		"no header":                  row,
 		"header without rule":        ledgerHeader + "\n" + row,
-		"too few cells":              head + "| a | reproduced | panic | x | program | - | - |\n",
-		"too many cells":             head + "| a | reproduced | panic | x | program | - | - | - | - |\n",
-		"unknown state":              head + "| a | open | panic | x | program | - | - | - |\n",
-		"name with a capital":        head + "| Abc | reproduced | panic | x | program | - | - | - |\n",
-		"name starting with a digit": head + "| 1abc | reproduced | panic | x | program | - | - | - |\n",
-		"empty name":                 head + "|  | reproduced | panic | x | program | - | - | - |\n",
-		"unknown form":               head + "| a | reproduced | panic | x | script | - | - | - |\n",
-		"test form without package":  head + "| a | reproduced | panic | x | test | - | - | - |\n",
-		"test form leaving the tree": head + "| a | reproduced | panic | x | test ../other | - | - | - |\n",
-		"test form with a root path": head + "| a | reproduced | panic | x | test /etc | - | - | - |\n",
-		"unknown need":               head + "| a | reproduced | panic | x | program | gpu | - | - |\n",
-		"unsolved without signature": head + "| a | filed | panic | - | program | - | - | - |\n",
+		"too few cells":              head + strings.TrimSuffix(row, " - |\n") + "\n",
+		"too many cells":             head + strings.TrimSuffix(row, "\n") + " - |\n",
+		"unknown state":              changed(cellState, "open"),
+		"name with a capital":        changed(cellName, "Abc"),
+		"name starting with a digit": changed(cellName, "1abc"),
+		"empty name":                 changed(cellName, ""),
+		"unknown class":              changed(cellClass, "feature"),
+		"unknown reach":              changed(cellReach, "nobody"),
+		"unknown form":               changed(cellForm, "script"),
+		"test form without package":  changed(cellForm, "test"),
+		"test form leaving the tree": changed(cellForm, "test ../other"),
+		"test form with a root path": changed(cellForm, "test /etc"),
+		"unknown need":               changed(cellNeeds, "gpu"),
+		"unsolved without signature": changed(cellSignature, "-"),
 		"duplicate name":             head + row + row,
-		"row that is not a row":      head + "a | reproduced | panic | x | program | - | - | -\n",
+		"row that is not a row":      head + strings.TrimPrefix(row, "| "),
 	}
 	for name, text := range cases {
 		t.Run(name, func(t *testing.T) {

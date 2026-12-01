@@ -53,6 +53,7 @@ Everything the fork adds has a place that says what it is.
 | `internal/hardening/fuzz/` | fuzz targets through the public API |
 | `internal/hardening/benchmark/` | benchmarks and allocation budgets |
 | `internal/hardening/vet/` | the fork's analyzers |
+| `internal/hardening/leads/`, `internal/hardening/leadspage/` | the leads as data and the program that writes their page |
 
 Go lets only a test in a package's own directory reach its unexported
 code, and lets only code under `basicwidget/` import
@@ -133,7 +134,7 @@ where each one is:
 
 | State | What exists |
 |---|---|
-| lead | a line in `bugs/leads.md`: a place that looks wrong, not yet shown to be |
+| lead | an entry in `bugs/leads.json`, shown in `bugs/leads.md`: a place that looks wrong, not yet shown to be |
 | reproduced | a directory `bugs/<name>/` with the issue text and a minimal program that fails on plain upstream |
 | filed | the same, with the link to the upstream issue the maintainer opened |
 | accepted | the same, once upstream agrees it is a bug |
@@ -170,8 +171,19 @@ regression test must pass forever. The same test holds each page to the
 code beside it, byte for byte.
 
 A lead becomes a bug only with a reproduction that fails on upstream.
-A lead that cannot be reproduced is struck from the list with the
-reason.
+The leads live in `bugs/leads.json`, each with its state: `open`,
+`reproduced` with the bug it became, `note` for what is true but not a
+defect at run time, `blocked` when no reproduction could be built yet,
+and `struck` with the reason when it was tried and is not a bug.
+`bugs/leads.md` is written from that file by
+`go run ./internal/hardening/leadspage`, and a test fails when the two
+disagree.
+
+In the ledger, each bug also carries a class and a reach. The class is
+`bug` when a reasonable app can hit it, and `robustness` when only
+misuse or an unusual argument does, though the library should then fail
+clearly or tolerate it. The reach says how likely an app is to meet it:
+`every app`, `some apps` or `contrived`.
 
 ## The simulator
 
