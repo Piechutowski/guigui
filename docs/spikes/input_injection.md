@@ -53,9 +53,9 @@ The digest is a SHA-256 chain over the pixels of every captured frame.
 
 ## Limits found
 
-- **The fork is too old.** It sits 491 commits behind upstream with none
-  of its own, and pins an Ebitengine without `exp/vmhost`. It must be
-  brought up to date first, which is a fast-forward.
+- **The fork was too old.** On the day of the spike it sat 491 commits
+  behind upstream with no code of its own, and pinned an Ebitengine
+  without `exp/vmhost`. It had to be brought level first.
 - **Experimental API.** `exp/vmhost` may change, and host and guest must
   be built against the same Ebitengine version.
 - **A display is still needed.** The guest is headless, but the host
@@ -81,8 +81,10 @@ The digest is a SHA-256 chain over the pixels of every captured frame.
 - A reproduction found by the simulator is a guest app plus a host
   script, both runnable against plain upstream.
 
-## Decisions it opens
+## Decisions it led to
 
-1. Fast-forward the fork to upstream main.
-2. Where the fork's contract lives, since upstream now has its own
-   four-line `AGENTS.md`.
+Both were taken on 2026-12-01.
+
+1. The fork was merged with upstream main at `00a8a2c`.
+2. The fork's contract lives in [`docs/hardening.md`](../hardening.md),
+   and upstream's `AGENTS.md` got one line that points to it.
