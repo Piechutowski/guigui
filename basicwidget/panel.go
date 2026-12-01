@@ -11,7 +11,6 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
@@ -24,6 +23,16 @@ type PanelStyle int
 const (
 	PanelStyleDefault PanelStyle = iota
 	PanelStyleSide
+)
+
+// PanelBackgroundStyle represents the background fill drawn behind a panel's content.
+type PanelBackgroundStyle int
+
+const (
+	// PanelBackgroundStyleNone draws no background fill.
+	PanelBackgroundStyleNone PanelBackgroundStyle = iota
+	// PanelBackgroundStyleSecondary fills the background with the secondary background color.
+	PanelBackgroundStyleSecondary
 )
 
 type PanelContentConstraints int
@@ -55,8 +64,21 @@ func (p *Panel) SetContent(widget guigui.Widget) {
 	p.panel.SetContent(widget)
 }
 
+// SetStyle applies the preset combination of orthogonal properties for the given style.
+// SetStyle re-applies every property on each call, so a per-property override takes effect
+// only when its setter is called after SetStyle.
 func (p *Panel) SetStyle(typ PanelStyle) {
-	p.panel.SetStyle(typ)
+	switch typ {
+	case PanelStyleDefault:
+		p.SetBackgroundStyle(PanelBackgroundStyleNone)
+	case PanelStyleSide:
+		p.SetBackgroundStyle(PanelBackgroundStyleSecondary)
+	}
+}
+
+// SetBackgroundStyle sets the background fill drawn behind the content.
+func (p *Panel) SetBackgroundStyle(style PanelBackgroundStyle) {
+	p.panel.setBackgroundStyle(style)
 }
 
 func (p *Panel) SetContentConstraints(c PanelContentConstraints) {
@@ -71,10 +93,6 @@ func (p *Panel) SetAutoBorder(auto bool) {
 	p.panel.SetAutoBorder(auto)
 }
 
-func (p *Panel) scrollOffset() (float64, float64) {
-	return p.panel.scrollOffset()
-}
-
 func (p *Panel) SetScrollOffset(offsetX, offsetY float64) {
 	p.panel.SetScrollOffset(offsetX, offsetY)
 }
@@ -83,8 +101,20 @@ func (p *Panel) SetScrollOffsetByDelta(offsetXDelta, offsetYDelta float64) {
 	p.panel.SetScrollOffsetByDelta(offsetXDelta, offsetYDelta)
 }
 
-func (p *Panel) setScrolBarVisible(visible bool) {
-	p.panel.setScrolVisible(visible)
+func (p *Panel) ForceSetScrollOffset(offsetX, offsetY float64) {
+	p.panel.forceSetScrollOffset(offsetX, offsetY)
+}
+
+func (p *Panel) ForceSetScrollOffsetByDelta(offsetXDelta, offsetYDelta float64) {
+	p.panel.forceSetScrollOffsetByDelta(offsetXDelta, offsetYDelta)
+}
+
+// EnsureRectangleVisible ensures the given rectangle, in content-local coordinates,
+// is visible in the viewport by scrolling if necessary.
+// If the rectangle is larger than the viewport, its top-left corner is aligned with
+// the top-left of the viewport.
+func (p *Panel) EnsureRectangleVisible(rect image.Rectangle) {
+	p.panel.EnsureRectangleVisible(rect)
 }
 
 func (p *Panel) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -111,19 +141,31 @@ type panel struct {
 	scrollVBar  scrollBar
 
 	border             panelBorder
-	style              PanelStyle
+	backgroundStyle    PanelBackgroundStyle
 	contentConstraints PanelContentConstraints
 	scrollHidden       bool
 
-	offsetX             float64
-	offsetY             float64
-	nextOffsetSet       bool
-	isNextOffsetDelta   bool
-	nextOffsetX         float64
-	nextOffsetY         float64
+	offsetX           float64
+	offsetY           float64
+	nextOffsetSet     bool
+	isNextOffsetDelta bool
+	nextOffsetX       float64
+	nextOffsetY       float64
+	animStartX        float64
+	animStartY        float64
+	animTargetX       float64
+	animTargetY       float64
+	// animCount counts down from scrollAnimMaxCount() at animation start to 0.
+	// A positive value indicates an animation is in flight.
+	animCount           int
 	scrollHBarCount     int
 	scrollVBarCount     int
 	contentSizeAtLayout image.Point
+
+	ensureVisibleRect image.Rectangle
+	ensureVisibleTick int64
+
+	onceDraw bool
 }
 
 func (p *panel) OnScroll(callback func(context *guigui.Context, offsetX, offsetY float64)) {
@@ -134,14 +176,14 @@ func (p *panel) SetContent(widget guigui.Widget) {
 	p.content = widget
 }
 
-func (p *panel) WriteStateKey(w *guigui.StateKeyWriter) {
-	w.WriteUint64(uint64(p.style))
+func (p *panel) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
+	w.WriteUint64(uint64(p.backgroundStyle))
 	w.WriteFloat64(p.offsetX)
 	w.WriteFloat64(p.offsetY)
 }
 
-func (p *panel) SetStyle(typ PanelStyle) {
-	p.style = typ
+func (p *panel) setBackgroundStyle(style PanelBackgroundStyle) {
+	p.backgroundStyle = style
 }
 
 func (p *panel) SetContentConstraints(c PanelContentConstraints) {
@@ -161,20 +203,63 @@ func (p *panel) scrollOffset() (float64, float64) {
 	return p.offsetX, p.offsetY
 }
 
-// SetScrollOffsetByDelta sets the offset by adding dx and dy to the current offset.
+// SetScrollOffsetByDelta animates the offset by adding dx and dy to the current
+// animation target (or the current offset if no animation is in flight).
 func (p *panel) SetScrollOffsetByDelta(dx, dy float64) {
+	if !p.onceDraw {
+		p.forceSetScrollOffsetByDelta(dx, dy)
+		return
+	}
+	baseX, baseY := p.offsetX, p.offsetY
+	if p.animCount > 0 {
+		baseX, baseY = p.animTargetX, p.animTargetY
+	}
+	p.SetScrollOffset(baseX+dx, baseY+dy)
+}
+
+// SetScrollOffset animates the offset to (x, y).
+func (p *panel) SetScrollOffset(x, y float64) {
+	if !p.onceDraw {
+		p.forceSetScrollOffset(x, y)
+		return
+	}
+	if p.animCount > 0 && p.animTargetX == x && p.animTargetY == y {
+		return
+	}
+	if p.offsetX == x && p.offsetY == y {
+		// The caller is asking to scroll to the current offset. If an animation
+		// is in flight, don't restart it toward its own mid-flight position —
+		// that would freeze the scroll. Observers of OnScroll that echo the
+		// offset back through SetScrollOffset would otherwise form a feedback
+		// loop. Callers that truly want to stop an animation at the current
+		// offset should use ForceSetScrollOffset.
+		return
+	}
+	// Animation supersedes any pending instant change.
+	p.nextOffsetSet = false
+	p.isNextOffsetDelta = false
+	p.nextOffsetX = 0
+	p.nextOffsetY = 0
+	p.animStartX = p.offsetX
+	p.animStartY = p.offsetY
+	p.animTargetX = x
+	p.animTargetY = y
+	p.animCount = scrollAnimMaxCount()
+}
+
+// forceSetScrollOffsetByDelta sets the offset by adding dx and dy to the
+// current offset immediately, without animation.
+func (p *panel) forceSetScrollOffsetByDelta(dx, dy float64) {
+	p.animCount = 0
 	p.nextOffsetSet = true
 	p.isNextOffsetDelta = true
 	p.nextOffsetX = dx
 	p.nextOffsetY = dy
 }
 
-// SetScrollOffset sets the offset to (x, y).
-func (p *panel) SetScrollOffset(x, y float64) {
-	p.setScrollOffset(x, y)
-}
-
-func (p *panel) setScrollOffset(x, y float64) {
+// forceSetScrollOffset sets the offset to (x, y) immediately, without animation.
+func (p *panel) forceSetScrollOffset(x, y float64) {
+	p.animCount = 0
 	if p.offsetX == x && p.offsetY == y {
 		return
 	}
@@ -184,8 +269,30 @@ func (p *panel) setScrollOffset(x, y float64) {
 	p.nextOffsetY = y
 }
 
-func (p *panel) setScrolVisible(visible bool) {
-	p.scrollHidden = !visible
+func (p *panel) EnsureRectangleVisible(rect image.Rectangle) {
+	p.ensureVisibleRect = rect
+	p.ensureVisibleTick = ebiten.Tick() + 1
+}
+
+func (p *panel) applyEnsureRectangleVisible(context *guigui.Context, widgetBounds *guigui.WidgetBounds) {
+	bounds := widgetBounds.Bounds()
+	w := float64(bounds.Dx())
+	h := float64(bounds.Dy())
+	r := p.ensureVisibleRect
+
+	newX, newY := p.offsetX, p.offsetY
+	if p.animCount > 0 {
+		newX, newY = p.animTargetX, p.animTargetY
+	}
+
+	// Scroll to show the far edge if it is past the viewport, then fall back to the
+	// near edge so that when the rectangle is larger than the viewport the near edge
+	// wins.
+	newX = max(min(newX, w-float64(r.Max.X)), -float64(r.Min.X))
+	newY = max(min(newY, h-float64(r.Max.Y)), -float64(r.Min.Y))
+
+	newX, newY = p.adjustOffset(context, widgetBounds, newX, newY)
+	p.SetScrollOffset(newX, newY)
 }
 
 func (p *panel) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -259,6 +366,7 @@ func (p *panel) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBound
 		guigui.DispatchEvent(p, panelEventScroll, p.offsetX, p.offsetY)
 	}
 
+	p.border.setPanelBounds(bounds)
 	layouter.LayoutWidget(&p.border, bounds)
 	layouter.LayoutWidget(&p.scrollWheel, widgetBounds.Bounds())
 	layouter.LayoutWidget(&p.scrollHBar, p.horizontalBarBounds(context, widgetBounds))
@@ -270,9 +378,10 @@ func (p *panel) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBound
 }
 
 func (p *panel) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
-	switch p.style {
-	case PanelStyleSide:
-		dst.Fill(basicwidgetdraw.BackgroundSecondaryColor(context.ColorMode()))
+	p.onceDraw = true
+	switch p.backgroundStyle {
+	case PanelBackgroundStyleSecondary:
+		dst.Fill(draw.BackgroundSecondaryColor(context.ColorMode()))
 	}
 }
 
@@ -294,17 +403,16 @@ func (p *panel) offset() (float64, float64) {
 }
 
 func (p *panel) adjustOffset(context *guigui.Context, widgetBounds *guigui.WidgetBounds, x, y float64) (float64, float64) {
-	r := p.scrollRange(context, widgetBounds)
+	r := p.scrollRange(context, widgetBounds.Bounds())
 	x = min(max(x, float64(r.Min.X)), float64(r.Max.X))
 	y = min(max(y, float64(r.Min.Y)), float64(r.Max.Y))
 	return x, y
 }
 
-func (p *panel) scrollRange(context *guigui.Context, widgetBounds *guigui.WidgetBounds) image.Rectangle {
-	bounds := widgetBounds.Bounds()
+func (p *panel) scrollRange(context *guigui.Context, panelBounds image.Rectangle) image.Rectangle {
 	cs := p.contentSizeAtLayout
 	return image.Rectangle{
-		Min: image.Pt(min(bounds.Dx()-cs.X, 0), min(bounds.Dy()-cs.Y, 0)),
+		Min: image.Pt(min(panelBounds.Dx()-cs.X, 0), min(panelBounds.Dy()-cs.Y, 0)),
 		Max: image.Pt(0, 0),
 	}
 }
@@ -371,7 +479,33 @@ func (p *panel) applyPendingScrollOffset() bool {
 	return true
 }
 
+// advanceScrollAnimation advances the scroll animation by one tick, updating
+// offsetX/Y. Returns true if offsetX/Y was modified.
+func (p *panel) advanceScrollAnimation() bool {
+	if p.animCount <= 0 {
+		return false
+	}
+	p.animCount--
+	if p.animCount <= 0 {
+		p.offsetX = p.animTargetX
+		p.offsetY = p.animTargetY
+		return true
+	}
+	max := scrollAnimMaxCount()
+	t := easeOutQuad(float64(max-p.animCount) / float64(max))
+	p.offsetX = p.animStartX + (p.animTargetX-p.animStartX)*t
+	p.offsetY = p.animStartY + (p.animTargetY-p.animStartY)*t
+	return true
+}
+
 func (p *panel) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
+	// Apply a deferred EnsureRectangleVisible request. Waiting a tick ensures the
+	// content has been measured so contentSizeAtLayout and the viewport are current.
+	if p.ensureVisibleTick > 0 && ebiten.Tick() >= p.ensureVisibleTick {
+		p.applyEnsureRectangleVisible(context, widgetBounds)
+		p.ensureVisibleTick = 0
+	}
+
 	shouldShowHBar := p.isHBarVisible(context, widgetBounds)
 	shouldShowVBar := p.isVBarVisible(context, widgetBounds)
 	// lastWheelX/Y are a one-tick signal: HandlePointingInput only runs on ticks
@@ -381,7 +515,11 @@ func (p *panel) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds)
 	p.scrollWheel.lastWheelY = 0
 
 	oldOffsetX, oldOffsetY := p.offsetX, p.offsetY
-	if p.applyPendingScrollOffset() {
+	offsetChanged := p.applyPendingScrollOffset()
+	if p.advanceScrollAnimation() {
+		offsetChanged = true
+	}
+	if offsetChanged {
 		p.offsetX, p.offsetY = p.adjustOffset(context, widgetBounds, p.offsetX, p.offsetY)
 		if p.offsetX != oldOffsetX || p.offsetY != oldOffsetY {
 			guigui.DispatchEvent(p, panelEventScroll, p.offsetX, p.offsetY)
@@ -475,9 +613,21 @@ type panelBorder struct {
 	panel      *panel
 	borders    PanelBorders
 	autoBorder bool
+
+	// panelBoundsRect is the parent panel's bounds rectangle, captured by
+	// [panel.Layout]. Used so [panelBorder.Draw] can query [panel.scrollRange]
+	// against the panel's bounds rather than the border's own bounds.
+	//
+	// The value is invalid and unavailable during the Build phase, as it is only
+	// populated once [panel.Layout] runs.
+	panelBoundsRect image.Rectangle
 }
 
-func (b *panelBorder) WriteStateKey(w *guigui.StateKeyWriter) {
+func (b *panelBorder) setPanelBounds(rect image.Rectangle) {
+	b.panelBoundsRect = rect
+}
+
+func (b *panelBorder) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteBool(b.borders.Start)
 	w.WriteBool(b.borders.Top)
 	w.WriteBool(b.borders.End)
@@ -509,9 +659,9 @@ func (p *panelBorder) Draw(context *guigui.Context, widgetBounds *guigui.WidgetB
 	var r image.Rectangle
 	if p.panel != nil {
 		offsetX, offsetY = p.panel.offset()
-		r = p.panel.scrollRange(context, widgetBounds)
+		r = p.panel.scrollRange(context, p.panelBoundsRect)
 	}
-	clr := draw.Color(context.ColorMode(), draw.SemanticColorBase, 0.8)
+	clr := draw.DividerColor(context.ColorMode())
 	if (p.panel != nil && p.autoBorder && offsetX < float64(r.Max.X)) || p.borders.Start {
 		vector.StrokeLine(dst, x0+strokeWidth/2, y0, x0+strokeWidth/2, y1, strokeWidth, clr, false)
 	}

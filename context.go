@@ -48,12 +48,13 @@ type Context struct {
 	app     *app
 	inBuild bool
 
-	appScaleMinus1       float64
-	defaultColorWarnOnce sync.Once
-	locales              []language.Tag
-	allLocales           []language.Tag
-	frontLayer           int64
-	envSource            EnvSource
+	appScaleMinus1          float64
+	defaultColorWarnOnce    sync.Once
+	locales                 []language.Tag
+	allLocales              []language.Tag
+	frontLayer              int64
+	envSource               EnvSource
+	preferredKeyBindingMode KeyBindingMode
 
 	defaultTickMethodCalled bool
 }
@@ -81,14 +82,14 @@ func (c *Context) SetAppScale(scale float64) {
 		return
 	}
 	c.appScaleMinus1 = scale - 1
-	c.app.requestRedraw(c.app.bounds(), requestRedrawReasonAppScale, nil)
+	c.app.enqueueRedrawRegion(c.app.bounds(), redrawReasonsOf(requestRedrawReasonAppScale), nil)
 }
 
 // ColorMode returns the resolved color mode.
 //
 // ColorMode never returns [ebiten.ColorModeUnknown].
 func (c *Context) ColorMode() ebiten.ColorMode {
-	if mode := ebiten.WindowColorMode(); mode != ebiten.ColorModeUnknown {
+	if mode := ebiten.PreferredColorMode(); mode != ebiten.ColorModeUnknown {
 		return mode
 	}
 	if mode := ebiten.SystemColorMode(); mode != ebiten.ColorModeUnknown {
@@ -101,18 +102,51 @@ func (c *Context) ColorMode() ebiten.ColorMode {
 //
 // PreferredColorMode might return [ebiten.ColorModeUnknown] if the color mode is not set.
 func (c *Context) PreferredColorMode() ebiten.ColorMode {
-	return ebiten.WindowColorMode()
+	return ebiten.PreferredColorMode()
 }
 
 // SetPreferredColorMode sets the preferred color mode.
 //
 // If mode is [ebiten.ColorModeUnknown], SetPreferredColorMode specifies the default system color mode.
 func (c *Context) SetPreferredColorMode(mode ebiten.ColorMode) {
-	if mode == ebiten.WindowColorMode() {
+	if mode == ebiten.PreferredColorMode() {
 		return
 	}
-	ebiten.SetWindowColorMode(mode)
-	c.app.requestRebuild(c.app.root.widgetState(), requestRedrawReasonColorMode)
+	ebiten.SetPreferredColorMode(mode)
+	c.app.requestRebuildAndRedrawScreen(requestRedrawReasonColorMode)
+}
+
+// KeyBindingMode returns the resolved key binding mode.
+// The effective mode is determined by the mode set by [Context.SetPreferredKeyBindingMode],
+// the environment variable GUIGUI_KEY_BINDING_MODE, and the system, in that priority order.
+//
+// KeyBindingMode never returns [KeyBindingModeUnknown].
+func (c *Context) KeyBindingMode() KeyBindingMode {
+	if c.preferredKeyBindingMode != KeyBindingModeUnknown {
+		return c.preferredKeyBindingMode
+	}
+	if envKeyBindingMode != KeyBindingModeUnknown {
+		return envKeyBindingMode
+	}
+	return systemKeyBindingMode()
+}
+
+// PreferredKeyBindingMode returns the key binding mode set by SetPreferredKeyBindingMode.
+//
+// PreferredKeyBindingMode might return [KeyBindingModeUnknown] if the mode is not set.
+func (c *Context) PreferredKeyBindingMode() KeyBindingMode {
+	return c.preferredKeyBindingMode
+}
+
+// SetPreferredKeyBindingMode sets the preferred key binding mode.
+//
+// If mode is [KeyBindingModeUnknown], SetPreferredKeyBindingMode specifies the default mode.
+func (c *Context) SetPreferredKeyBindingMode(mode KeyBindingMode) {
+	if c.preferredKeyBindingMode == mode {
+		return
+	}
+	c.preferredKeyBindingMode = mode
+	c.app.requestRebuildAndRedrawScreen(requestRedrawReasonKeyBindingMode)
 }
 
 var (
@@ -122,9 +156,9 @@ var (
 func init() {
 	switch envColorModeStr {
 	case "light":
-		ebiten.SetWindowColorMode(ebiten.ColorModeLight)
+		ebiten.SetPreferredColorMode(ebiten.ColorModeLight)
 	case "dark":
-		ebiten.SetWindowColorMode(ebiten.ColorModeDark)
+		ebiten.SetPreferredColorMode(ebiten.ColorModeDark)
 	case "":
 	default:
 		slog.Warn(fmt.Sprintf("invalid GUIGUI_COLOR_MODE: %s", envColorModeStr))
@@ -202,7 +236,7 @@ func (c *Context) SetAppLocales(locales []language.Tag) {
 	c.locales = append(c.locales, locales...)
 	c.allLocales = slices.Delete(c.allLocales, 0, len(c.allLocales))
 
-	c.app.requestRedraw(c.app.bounds(), requestRedrawReasonLocale, nil)
+	c.app.enqueueRedrawRegion(c.app.bounds(), redrawReasonsOf(requestRedrawReasonLocale), nil)
 }
 
 // AppBounds returns the bounds of the application.
@@ -257,14 +291,15 @@ func (c *Context) IsEnabled(widget Widget) bool {
 }
 
 // SetButtonInputReceptive sets whether the widget receives button input events
-// even when it is not focused. This is useful for modeless popups like context menus,
-// where the popup needs to handle keyboard navigation (Up/Down/Enter/Escape)
-// while another widget retains focus.
+// even when it is not focused. The effect does not extend to the widget's
+// descendants, which continue to follow normal focus rules. For example, a
+// container can handle a single global key, such as closing on Escape, while its
+// subtree still obeys focus.
 //
-// A button-input-receptive widget and all its descendants receive button input
-// events via [Widget.HandleButtonInput]. Unlike focus, ancestors of a
-// button-input-receptive widget do not receive button input events themselves;
-// the framework only traverses through them to reach the receptive widget.
+// The widget receives button input events via [Widget.HandleButtonInput]. Unlike
+// focus, ancestors of a button-input-receptive widget do not receive button input
+// events themselves; the framework only traverses through them to reach the
+// receptive widget.
 func (c *Context) SetButtonInputReceptive(widget Widget, receptive bool) {
 	widget.widgetState().buttonInputReceptive = receptive
 }
@@ -343,17 +378,17 @@ func (c *Context) IsFocused(widget Widget) bool {
 	return c.canHaveFocus(widget.widgetState()) && areWidgetsSame(c.app.focusedWidget, widget)
 }
 
-// IsFocusedOrHasFocusedChild reports whether the widget is focused
+// IsFocusedOrHasFocusedDescendant reports whether the widget is focused
 // or has a focused descendant.
 //
-// IsFocusedOrHasFocusedChild must not be called in [Widget.Build] implementations
+// IsFocusedOrHasFocusedDescendant must not be called in [Widget.Build] implementations
 // because it depends on the finished widget tree.
-func (c *Context) IsFocusedOrHasFocusedChild(widget Widget) bool {
+func (c *Context) IsFocusedOrHasFocusedDescendant(widget Widget) bool {
 	if c.inBuild {
-		panic("guigui: IsFocusedOrHasFocusedChild cannot be called in Build")
+		panic("guigui: IsFocusedOrHasFocusedDescendant cannot be called in Build")
 	}
 	widgetState := widget.widgetState()
-	return widgetState.focusedOrHasFocusedChild && widgetState.isInTree(c.app.buildCount) && widgetState.isVisible()
+	return widgetState.focusedOrHasFocusedDescendant && widgetState.isInTree(c.app.buildCount) && widgetState.isVisible()
 }
 
 // Opacity returns the opacity of the widget.

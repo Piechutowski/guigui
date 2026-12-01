@@ -5,27 +5,21 @@ package basicwidget
 
 import (
 	"image"
-	"runtime"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
-func adjustedWheel() (float64, float64) {
-	x, y := ebiten.Wheel()
-	switch runtime.GOOS {
-	case "darwin":
-		x *= 2
-		y *= 2
-	case "windows":
-		x *= 4
-		y *= 4
-	}
-	return x, y
+// scrollDelta returns the scrolling amounts of the current tick in physical pixels.
+func scrollDelta(context *guigui.Context) (float64, float64) {
+	// The amounts are not scaled by the application scale, so the content moves
+	// the same physical distance as the scrolling gesture.
+	x, y := ebiten.ScrollDelta()
+	s := context.DeviceScale()
+	return x * s, y * s
 }
 
 func scrollBarFadingInTime() int {
@@ -42,6 +36,12 @@ func scrollBarShowingTime() int {
 
 func scrollBarMaxCount() int {
 	return scrollBarFadingInTime() + scrollBarShowingTime() + scrollBarFadingOutTime()
+}
+
+// scrollAnimMaxCount returns the duration in ticks of the scroll-offset
+// animation triggered by API calls like SetScrollOffset and setTopItem.
+func scrollAnimMaxCount() int {
+	return ebiten.TPS() / 10
 }
 
 func scrollThumbOpacity(count int) float64 {
@@ -77,10 +77,6 @@ func startShowingBarCount(count int) int {
 	}
 }
 
-func scrollWheelSpeed(context *guigui.Context) float64 {
-	return 4 * context.Scale()
-}
-
 func scrollBarAreaSize(context *guigui.Context) int {
 	return UnitSize(context) / 2
 }
@@ -93,25 +89,31 @@ func scrollThumbPadding(context *guigui.Context) float64 {
 	return 2 * context.Scale()
 }
 
+func scrollThumbMinSize(context *guigui.Context, trackLength float64) float64 {
+	return min(float64(UnitSize(context)), 0.5*trackLength)
+}
+
 func scrollThumbSize(context *guigui.Context, widgetBounds *guigui.WidgetBounds, contentSize image.Point) (float64, float64) {
 	bounds := widgetBounds.Bounds()
 	padding := scrollThumbPadding(context)
 
 	var w, h float64
 	if contentSize.X > bounds.Dx() {
-		w = (float64(bounds.Dx()) - 2*padding) * float64(bounds.Dx()) / float64(contentSize.X)
-		w = max(w, scrollThumbStrokeWidth(context))
+		trackLength := float64(bounds.Dx()) - 2*padding
+		w = trackLength * float64(bounds.Dx()) / float64(contentSize.X)
+		w = max(w, scrollThumbMinSize(context, trackLength))
 	}
 	if contentSize.Y > bounds.Dy() {
-		h = (float64(bounds.Dy()) - 2*padding) * float64(bounds.Dy()) / float64(contentSize.Y)
-		h = max(h, scrollThumbStrokeWidth(context))
+		trackLength := float64(bounds.Dy()) - 2*padding
+		h = trackLength * float64(bounds.Dy()) / float64(contentSize.Y)
+		h = max(h, scrollThumbMinSize(context, trackLength))
 	}
 	return w, h
 }
 
 type scrollOffsetGetSetter interface {
 	scrollOffset() (float64, float64)
-	setScrollOffset(x, y float64)
+	forceSetScrollOffset(x, y float64)
 }
 
 type scrollWheel struct {
@@ -123,7 +125,7 @@ type scrollWheel struct {
 	lastWheelY      float64
 }
 
-func (s *scrollWheel) WriteStateKey(w *guigui.StateKeyWriter) {
+func (s *scrollWheel) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	writePoint(w, s.contentSize)
 }
 
@@ -154,20 +156,44 @@ func (s *scrollWheel) HandlePointingInput(context *guigui.Context, widgetBounds 
 		return guigui.HandleInputResult{}
 	}
 
-	wheelX, wheelY := adjustedWheel()
-	s.lastWheelX = wheelX
-	s.lastWheelY = wheelY
-
-	if wheelX != 0 || wheelY != 0 {
-		offsetX, offsetY := s.offsetGetSetter.scrollOffset()
-		offsetX += wheelX * scrollWheelSpeed(context)
-		offsetY += wheelY * scrollWheelSpeed(context)
-		s.offsetGetSetter.setScrollOffset(offsetX, offsetY)
-		// TODO: If the actual offset is not changed, this should not return HandleInputByWidget (#204).
-		return guigui.HandleInputByWidget(s)
+	dx, dy := scrollDelta(context)
+	if dx == 0 && dy == 0 {
+		s.lastWheelX = 0
+		s.lastWheelY = 0
+		return guigui.HandleInputResult{}
 	}
 
-	return guigui.HandleInputResult{}
+	offsetX, offsetY := s.offsetGetSetter.scrollOffset()
+	bounds := widgetBounds.Bounds()
+	// Clamp the prospective offset to the scrollable range to see whether the
+	// wheel would move the content.
+	minX := float64(min(bounds.Dx()-s.contentSize.X, 0))
+	minY := float64(min(bounds.Dy()-s.contentSize.Y, 0))
+	newX := min(max(offsetX+dx, minX), 0)
+	newY := min(max(offsetY+dy, minY), 0)
+
+	// Report scrolling only on an axis that actually moved, so a stale axis
+	// does not keep its scroll bar visible.
+	if newX != offsetX {
+		s.lastWheelX = dx
+	} else {
+		s.lastWheelX = 0
+	}
+	if newY != offsetY {
+		s.lastWheelY = dy
+	} else {
+		s.lastWheelY = 0
+	}
+
+	if newX == offsetX && newY == offsetY {
+		// Already at the scroll limit in the wheel's direction. Don't consume
+		// the event, so it can fall through to a scrollable widget behind this
+		// one.
+		return guigui.HandleInputResult{}
+	}
+
+	s.offsetGetSetter.forceSetScrollOffset(newX, newY)
+	return guigui.HandleInputByWidget(s)
 }
 
 type scrollBar struct {
@@ -185,7 +211,7 @@ type scrollBar struct {
 	onceDraw              bool
 }
 
-func (s *scrollBar) WriteStateKey(w *guigui.StateKeyWriter) {
+func (s *scrollBar) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteBool(s.horizontal)
 	writePoint(w, s.contentSize)
 }
@@ -270,9 +296,9 @@ func (s *scrollBar) HandlePointingInput(context *guigui.Context, widgetBounds *g
 						offset -= float64(pageSize)
 					}
 					if s.horizontal {
-						s.offsetGetSetter.setScrollOffset(offset, offsetY)
+						s.offsetGetSetter.forceSetScrollOffset(offset, offsetY)
 					} else {
-						s.offsetGetSetter.setScrollOffset(offsetX, offset)
+						s.offsetGetSetter.forceSetScrollOffset(offsetX, offset)
 					}
 					return guigui.HandleInputByWidget(s)
 				}
@@ -283,7 +309,7 @@ func (s *scrollBar) HandlePointingInput(context *guigui.Context, widgetBounds *g
 		}
 	}
 
-	if wheelX, wheelY := adjustedWheel(); wheelX != 0 || wheelY != 0 {
+	if dx, dy := scrollDelta(context); dx != 0 || dy != 0 {
 		s.dragging = false
 	}
 
@@ -313,7 +339,7 @@ func (s *scrollBar) HandlePointingInput(context *guigui.Context, widgetBounds *g
 				offsetPerPixel := float64(s.contentSize.Y-cs.Y) / trackHeight
 				offsetY = s.draggingStartOffset + float64(-dy)*offsetPerPixel
 			}
-			s.offsetGetSetter.setScrollOffset(offsetX, offsetY)
+			s.offsetGetSetter.forceSetScrollOffset(offsetX, offsetY)
 		}
 		return guigui.HandleInputByWidget(s)
 	}
@@ -336,7 +362,7 @@ func (s *scrollBar) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBou
 		return
 	}
 	s.onceDraw = true
-	barColor := draw.Color(context.ColorMode(), draw.SemanticColorBase, 0.2)
+	barColor := draw.ScrollBarColor(context.ColorMode())
 	barColor = draw.ScaleAlpha(barColor, s.alpha)
-	basicwidgetdraw.DrawRoundedRect(context, dst, s.thumbBounds, barColor, RoundedCornerRadius(context))
+	draw.DrawRoundedRect(context, dst, s.thumbBounds, barColor, RoundedCornerRadius(context))
 }

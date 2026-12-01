@@ -19,8 +19,6 @@ import (
 // The previously focused widget retains focus while the context menu is open,
 // so that widgets like [TextInput] can continue to show their cursor and selection.
 //
-// Keyboard navigation (Up/Down/Enter/Escape) is supported via [guigui.Context.SetButtonInputReceptive].
-//
 // Use [ContextMenuArea.PopupMenu] to configure the menu items.
 type ContextMenuArea[T comparable] struct {
 	guigui.DefaultWidget
@@ -42,7 +40,7 @@ func (c *ContextMenuArea[T]) Build(context *guigui.Context, adder *guigui.ChildA
 		adder.AddWidget(&c.popupMenu)
 	}
 	c.popupMenu.setModal(false)
-	context.SetButtonInputReceptive(c, c.popupMenu.IsOpen())
+	c.popupMenu.setButtonInputReceptiveWhileUnfocused(true)
 	return nil
 }
 
@@ -53,6 +51,13 @@ func (c *ContextMenuArea[T]) Layout(context *guigui.Context, widgetBounds *guigu
 		Min: c.menuPosition,
 		Max: c.menuPosition.Add(menuSize),
 	})
+}
+
+// Measure implements [guigui.Widget.Measure].
+func (c *ContextMenuArea[T]) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {
+	// Returning zero keeps a ContextMenuArea from contributing an unexpected size when used as an item
+	// in a layout such as LinearLayout, which would otherwise pick up the inherited DefaultWidget size.
+	return image.Point{}
 }
 
 // HandlePointingInput implements [guigui.Widget.HandlePointingInput].

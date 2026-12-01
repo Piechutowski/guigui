@@ -6,15 +6,14 @@ package main
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"os"
 	"slices"
-	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
 
 	"github.com/guigui-gui/guigui"
 	"github.com/guigui-gui/guigui/basicwidget"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 )
 
 type Toast struct {
@@ -23,10 +22,10 @@ type Toast struct {
 	popup   basicwidget.Popup
 	content toastContent
 
-	openedAt      time.Time
-	duration      time.Duration
+	openedTicks   int
+	durationTicks int
 	message       string
-	semanticColor basicwidgetdraw.SemanticColor
+	tint          color.Color
 }
 
 func (t *Toast) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -36,11 +35,11 @@ func (t *Toast) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 		t.popup.SetOpen(false)
 	})
 	t.content.SetText(t.message)
-	t.content.SetSemanticColor(t.semanticColor)
+	t.content.SetTintColor(t.tint)
 	t.popup.SetContent(&t.content)
 	t.popup.SetModal(false)
 	t.popup.SetCloseByClickingOutside(false)
-	t.popup.SetBackgroundSemanticColor(t.semanticColor)
+	t.popup.SetTintColor(t.tint)
 
 	return nil
 }
@@ -50,7 +49,7 @@ func (t *Toast) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBound
 }
 
 func (t *Toast) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
-	if t.popup.IsOpen() && t.duration > 0 {
+	if t.popup.IsOpen() && t.durationTicks > 0 {
 		// Check if the cursor is on the toast by a simple geometric check.
 		// IsHitAtCursor is not suitable here because the popup content is in a higher layer,
 		// which blocks the Toast widget from being considered "hit".
@@ -58,9 +57,12 @@ func (t *Toast) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds)
 		// but this has not been decided yet.
 		if image.Pt(ebiten.CursorPosition()).In(widgetBounds.VisibleBounds()) {
 			// Reset the timer while the cursor is on the toast.
-			t.openedAt = time.Now()
-		} else if time.Since(t.openedAt) >= t.duration {
-			t.popup.SetOpen(false)
+			t.openedTicks = 0
+		} else {
+			t.openedTicks++
+			if t.openedTicks >= t.durationTicks {
+				t.popup.SetOpen(false)
+			}
 		}
 	}
 	return nil
@@ -83,17 +85,17 @@ func (t *Toast) SetHasCloseButton(hasCloseButton bool) {
 	t.content.hasCloseButton = hasCloseButton
 }
 
-func (t *Toast) SetDuration(duration time.Duration) {
-	t.duration = duration
+func (t *Toast) SetDurationInTicks(ticks int) {
+	t.durationTicks = ticks
 }
 
-func (t *Toast) SetSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	t.semanticColor = semanticColor
+func (t *Toast) SetTintColor(tint color.Color) {
+	t.tint = tint
 }
 
 func (t *Toast) SetOpen(open bool) {
 	if open {
-		t.openedAt = time.Now()
+		t.openedTicks = 0
 	}
 	t.popup.SetOpen(open)
 }
@@ -106,6 +108,7 @@ type toastContent struct {
 	text        basicwidget.Text
 	closeButton basicwidget.Button
 
+	tint           color.Color
 	hasCloseButton bool
 
 	linearLayout      guigui.LinearLayout
@@ -116,9 +119,9 @@ func (t *toastContent) SetText(text string) {
 	t.text.SetValue(text)
 }
 
-func (t *toastContent) SetSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	t.text.SetSemanticColor(semanticColor)
-	t.closeButton.SetSemanticColor(semanticColor)
+func (t *toastContent) SetTintColor(tint color.Color) {
+	t.tint = tint
+	t.closeButton.SetTintColor(tint)
 }
 
 func (t *toastContent) OnClose(f func(context *guigui.Context)) {
@@ -131,6 +134,11 @@ func (t *toastContent) Build(context *guigui.Context, adder *guigui.ChildAdder) 
 		adder.AddWidget(&t.closeButton)
 	}
 
+	var style basicwidget.TextStyle
+	if t.tint != nil {
+		style.SetColor(basicwidget.TextColorFromTint(context, t.tint))
+	}
+	t.text.SetBaseStyle(&style)
 	t.text.SetVerticalAlign(basicwidget.VerticalAlignMiddle)
 	t.closeButton.SetText("Close")
 	t.closeButton.OnUp(func(context *guigui.Context) {
@@ -180,85 +188,59 @@ func (t *toastContent) Measure(context *guigui.Context, constraints guigui.Const
 type Root struct {
 	guigui.DefaultWidget
 
-	background           basicwidget.Background
-	semanticColorControl basicwidget.SegmentedControl[basicwidgetdraw.SemanticColor]
-	showToastButton      basicwidget.Button
+	background      basicwidget.Background
+	tintControl     basicwidget.SegmentedControl[color.Color]
+	showToastButton basicwidget.Button
 
-	toasts        guigui.WidgetSlice[*Toast]
-	bottomOffsets []int
+	toasts guigui.WidgetSlice[*Toast]
 
-	toastCounter     int
-	nextBottomOffset int
-	semanticColor    basicwidgetdraw.SemanticColor
+	toastCounter int
+	tint         color.Color
 }
 
 func (r *Root) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	adder.AddWidget(&r.background)
-	adder.AddWidget(&r.semanticColorControl)
+	adder.AddWidget(&r.tintControl)
 	adder.AddWidget(&r.showToastButton)
-	for i := range r.toasts.Len() {
-		adder.AddWidget(r.toasts.At(i))
+	for _, t := range r.toasts.All() {
+		adder.AddWidget(t)
 	}
 
-	r.semanticColorControl.SetItems([]basicwidget.SegmentedControlItem[basicwidgetdraw.SemanticColor]{
-		{Text: "Base", Value: basicwidgetdraw.SemanticColorBase},
-		{Text: "Accent", Value: basicwidgetdraw.SemanticColorAccent},
-		{Text: "Info", Value: basicwidgetdraw.SemanticColorInfo},
-		{Text: "Success", Value: basicwidgetdraw.SemanticColorSuccess},
-		{Text: "Warning", Value: basicwidgetdraw.SemanticColorWarning},
-		{Text: "Danger", Value: basicwidgetdraw.SemanticColorDanger},
+	r.tintControl.SetItems([]basicwidget.SegmentedControlItem[color.Color]{
+		{Text: "Default", Value: nil},
+		{Text: "Accent", Value: basicwidget.AccentTintColor()},
+		{Text: "Info", Value: basicwidget.InfoTintColor()},
+		{Text: "Success", Value: basicwidget.SuccessTintColor()},
+		{Text: "Warning", Value: basicwidget.WarningTintColor()},
+		{Text: "Danger", Value: basicwidget.DangerTintColor()},
 	})
-	r.semanticColorControl.SelectItemByValue(r.semanticColor)
-	r.semanticColorControl.OnItemSelected(func(context *guigui.Context, index int) {
-		if item, ok := r.semanticColorControl.ItemByIndex(index); ok {
-			r.semanticColor = item.Value
+	r.tintControl.SelectItemByValue(r.tint)
+	r.tintControl.OnItemSelected(func(context *guigui.Context, index int) {
+		if item, ok := r.tintControl.ItemByIndex(index); ok {
+			r.tint = item.Value
 		}
 	})
 
 	r.showToastButton.SetText("Show Toast")
 	r.showToastButton.OnDown(func(context *guigui.Context) {
-		r.showToast(context)
+		r.showToast()
 	})
 
 	return nil
 }
 
-func (r *Root) showToast(context *guigui.Context) {
+func (r *Root) showToast() {
 	r.toastCounter++
-	hasCloseButton := r.toastCounter%2 == 0
 
-	// Find a free slot.
-	idx := -1
-	for i := range r.toasts.Len() {
-		if !r.toasts.At(i).IsOpen() {
-			idx = i
-			break
-		}
-	}
-
-	// If no free slot, add a new one.
-	if idx == -1 {
-		idx = r.toasts.Len()
-		r.toasts.SetLen(idx + 1)
-	}
+	// Append a new toast so that the slot order matches the order the toasts were shown in.
+	idx := r.toasts.Len()
+	r.toasts.SetLen(idx + 1)
 
 	t := r.toasts.At(idx)
 	t.SetMessage(fmt.Sprintf("Toast #%d", r.toastCounter))
-	t.SetHasCloseButton(hasCloseButton)
-	t.SetDuration(3 * time.Second)
-	t.SetSemanticColor(r.semanticColor)
-
-	// Grow the offsets slice if needed.
-	if len(r.bottomOffsets) <= idx {
-		r.bottomOffsets = slices.Grow(r.bottomOffsets, idx+1-len(r.bottomOffsets))[:idx+1]
-	}
-	r.bottomOffsets[idx] = r.nextBottomOffset
-
-	u := basicwidget.UnitSize(context)
-	gap := u / 4
-	contentHeight := t.Measure(context, guigui.Constraints{}).Y
-	r.nextBottomOffset += contentHeight + gap
-
+	t.SetHasCloseButton(r.toastCounter%2 == 0)
+	t.SetDurationInTicks(3 * ebiten.TPS())
+	t.SetTintColor(r.tint)
 	t.SetOpen(true)
 }
 
@@ -270,8 +252,8 @@ func (r *Root) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds
 
 	// Position the segmented control and button at the top-left with some padding.
 	topLeft := appBounds.Min.Add(image.Pt(u, u))
-	controlSize := r.semanticColorControl.Measure(context, guigui.Constraints{})
-	layouter.LayoutWidget(&r.semanticColorControl, image.Rectangle{
+	controlSize := r.tintControl.Measure(context, guigui.Constraints{})
+	layouter.LayoutWidget(&r.tintControl, image.Rectangle{
 		Min: topLeft,
 		Max: topLeft.Add(controlSize),
 	})
@@ -283,33 +265,31 @@ func (r *Root) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds
 		Max: image.Pt(topLeft.X+buttonSize.X, buttonTop+buttonSize.Y),
 	})
 
-	// Position each toast based on its assigned bottom offset.
-	// Toasts stay at their assigned position even when others close.
+	// Stack the toasts upwards from the bottom in the order they were shown.
+	// A closed toast keeps reserving its space so that the others stay at their position.
 	margin := u / 2
+	gap := u / 4
 	baseY := appBounds.Max.Y - margin
 
+	var bottomOffset int
 	allClosed := true
-	for i := range r.toasts.Len() {
-		t := r.toasts.At(i)
-		if !t.IsOpen() {
-			continue
-		}
-		allClosed = false
-
+	for _, t := range r.toasts.All() {
 		contentSize := t.Measure(context, guigui.Constraints{})
-		bottomY := baseY - r.bottomOffsets[i]
-		toastBounds := image.Rectangle{
-			Min: image.Pt(appBounds.Max.X-margin-contentSize.X, bottomY-contentSize.Y),
-			Max: image.Pt(appBounds.Max.X-margin, bottomY),
+		if t.IsOpen() {
+			allClosed = false
+			bottomY := baseY - bottomOffset
+			toastBounds := image.Rectangle{
+				Min: image.Pt(appBounds.Max.X-margin-contentSize.X, bottomY-contentSize.Y),
+				Max: image.Pt(appBounds.Max.X-margin, bottomY),
+			}
+			layouter.LayoutWidget(t, toastBounds)
 		}
-		layouter.LayoutWidget(t, toastBounds)
+		bottomOffset += contentSize.Y + gap
 	}
 
 	// Reset when all toasts are closed.
 	if allClosed {
 		r.toasts.SetLen(0)
-		r.bottomOffsets = r.bottomOffsets[:0]
-		r.nextBottomOffset = 0
 	}
 }
 
@@ -317,9 +297,6 @@ func main() {
 	op := &guigui.RunOptions{
 		Title:         "Toast",
 		WindowMinSize: image.Pt(400, 300),
-		RunGameOptions: &ebiten.RunGameOptions{
-			ApplePressAndHoldEnabled: true,
-		},
 	}
 	if err := guigui.Run(&Root{}, op); err != nil {
 		fmt.Fprintln(os.Stderr, err)

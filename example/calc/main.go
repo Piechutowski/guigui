@@ -9,8 +9,6 @@ import (
 	"os"
 	"slices"
 
-	"github.com/hajimehoshi/ebiten/v2"
-
 	"github.com/guigui-gui/guigui"
 	"github.com/guigui-gui/guigui/basicwidget"
 	"github.com/guigui-gui/guigui/example/calc/internal/calc"
@@ -75,8 +73,10 @@ func (r *Root) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	adder.AddWidget(&r.displayText)
 
 	r.displayText.SetSelectable(true)
-	r.displayText.SetBold(true)
-	r.displayText.SetTabular(true)
+	var style basicwidget.TextStyle
+	style.SetBold(true)
+	style.SetTabular(true)
+	r.displayText.SetBaseStyle(&style)
 	r.displayText.SetHorizontalAlign(basicwidget.HorizontalAlignEnd)
 	r.displayText.SetVerticalAlign(basicwidget.VerticalAlignMiddle)
 	r.displayText.SetScale(3)
@@ -183,9 +183,6 @@ func main() {
 		Title:         "Calculator",
 		WindowMinSize: image.Pt(300, 400),
 		WindowSize:    image.Pt(320, 480),
-		RunGameOptions: &ebiten.RunGameOptions{
-			ApplePressAndHoldEnabled: true,
-		},
 	}
 	if err := guigui.Run(&Root{}, op); err != nil {
 		fmt.Fprintln(os.Stderr, err)

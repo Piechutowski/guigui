@@ -5,7 +5,6 @@ package basicwidget
 
 import (
 	"image"
-	"image/color"
 	"slices"
 
 	"github.com/guigui-gui/guigui"
@@ -17,7 +16,7 @@ var (
 
 type SelectItem[T comparable] struct {
 	Text         string
-	TextColor    color.Color
+	TextStyle    ItemTextStyle
 	Header       bool
 	Content      guigui.Widget
 	Unselectable bool
@@ -39,6 +38,8 @@ type Select[T comparable] struct {
 
 	indexAtOpen int
 
+	itemSelectedDispatchedFromPopupMenu bool
+
 	onDown                  func(context *guigui.Context)
 	onPopupMenuItemSelected func(context *guigui.Context, index int)
 }
@@ -53,12 +54,13 @@ func (s *Select[T]) updatePopupMenuItems() {
 	for i, item := range s.items {
 		pmItem := PopupMenuItem[T]{
 			Text:         item.Text,
-			TextColor:    item.TextColor,
+			TextStyle:    item.TextStyle,
 			Header:       item.Header,
 			Content:      item.Content,
 			Unselectable: item.Unselectable,
 			Border:       item.Border,
 			Disabled:     item.Disabled,
+			Checked:      i == s.indexAtOpen,
 			Value:        item.Value,
 		}
 		if s.popupMenu.IsOpen() && pmItem.Content != nil {
@@ -80,7 +82,7 @@ func (s *Select[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) err
 	}
 
 	s.popupMenu.setModal(false)
-	context.SetButtonInputReceptive(s, s.popupMenu.IsOpen())
+	s.popupMenu.setButtonInputReceptiveWhileUnfocused(true)
 
 	s.updatePopupMenuItems()
 	if index := s.popupMenu.SelectedItemIndex(); index >= 0 {
@@ -108,16 +110,19 @@ func (s *Select[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) err
 		}
 	}
 	s.button.OnDown(s.onDown)
-	s.button.setKeepPressed(s.popupMenu.IsOpen())
+	// The button is not toggleable, and thus ignores clicks while the popup menu is open.
+	// This is required not to reopen the menu right after the menu is closed by a click.
+	s.button.SetPressed(s.popupMenu.IsOpen())
 	context.SetEnabled(&s.button, context.IsEnabled(s) && len(s.items) > 0)
 
 	if s.onPopupMenuItemSelected == nil {
 		s.onPopupMenuItemSelected = func(context *guigui.Context, index int) {
+			s.itemSelectedDispatchedFromPopupMenu = true
 			guigui.DispatchEvent(s, selectEventItemSelected, index)
 		}
 	}
 	s.popupMenu.OnItemSelected(s.onPopupMenuItemSelected)
-	s.popupMenu.SetCheckmarkIndex(s.indexAtOpen)
+	s.popupMenu.SetReservesCheckmarkSpace(true)
 
 	return nil
 }
@@ -172,11 +177,27 @@ func (s *Select[T]) SelectedItemIndex() int {
 }
 
 func (s *Select[T]) SelectItemByIndex(index int) {
+	prev := s.popupMenu.SelectedItemIndex()
+	// The popup menu dispatches the event only while its handler chain is wired (during
+	// the child widgets' Build, and only when open), so reset the flag and let the check
+	// below dispatch it if the chain stayed silent.
+	s.itemSelectedDispatchedFromPopupMenu = false
 	s.popupMenu.SelectItemByIndex(index)
+	if cur := s.popupMenu.SelectedItemIndex(); cur != prev && cur >= 0 && !s.itemSelectedDispatchedFromPopupMenu {
+		guigui.DispatchEvent(s, selectEventItemSelected, cur)
+	}
 }
 
 func (s *Select[T]) SelectItemByValue(value T) {
+	prev := s.popupMenu.SelectedItemIndex()
+	// The popup menu dispatches the event only while its handler chain is wired (during
+	// the child widgets' Build, and only when open), so reset the flag and let the check
+	// below dispatch it if the chain stayed silent.
+	s.itemSelectedDispatchedFromPopupMenu = false
 	s.popupMenu.SelectItemByValue(value)
+	if cur := s.popupMenu.SelectedItemIndex(); cur != prev && cur >= 0 && !s.itemSelectedDispatchedFromPopupMenu {
+		guigui.DispatchEvent(s, selectEventItemSelected, cur)
+	}
 }
 
 func (s *Select[T]) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {

@@ -15,13 +15,18 @@ import (
 type TextInputs struct {
 	guigui.DefaultWidget
 
+	textInputFormPanel          basicwidget.Panel
 	textInputForm               basicwidget.Form
 	singleLineText              basicwidget.Text
 	singleLineTextInput         guigui.WidgetWithSize[*textInputContainer]
+	placeholderText             basicwidget.Text
+	placeholderTextInput        guigui.WidgetWithSize[*textInputContainer]
 	errorText                   basicwidget.Text
 	errorTextInput              guigui.WidgetWithSize[*textInputContainer]
 	singleLineWithIconText      basicwidget.Text
 	singleLineWithIconTextInput guigui.WidgetWithSize[*textInputContainer]
+	passwordText                basicwidget.Text
+	passwordTextInput           guigui.WidgetWithSize[*textInputContainer]
 	multilineText               basicwidget.Text
 	multilineTextInput          guigui.WidgetWithSize[*textInputContainer]
 	inlineText                  basicwidget.Text
@@ -32,10 +37,10 @@ type TextInputs struct {
 	horizontalAlignSegmentedControl basicwidget.SegmentedControl[basicwidget.HorizontalAlign]
 	verticalAlignText               basicwidget.Text
 	verticalAlignSegmentedControl   basicwidget.SegmentedControl[basicwidget.VerticalAlign]
-	autoWrapText                    basicwidget.Text
-	autoWrapToggle                  basicwidget.Toggle
-	cursorBlinkingText              basicwidget.Text
-	cursorBlinkingToggle            basicwidget.Toggle
+	wrapModeText                    basicwidget.Text
+	wrapModeSegmentedControl        basicwidget.SegmentedControl[basicwidget.WrapMode]
+	caretBlinkingText               basicwidget.Text
+	caretBlinkingToggle             basicwidget.Toggle
 	editableText                    basicwidget.Text
 	editableToggle                  basicwidget.Toggle
 	enabledText                     basicwidget.Text
@@ -45,8 +50,12 @@ type TextInputs struct {
 }
 
 func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
-	adder.AddWidget(&t.textInputForm)
+	adder.AddWidget(&t.textInputFormPanel)
 	adder.AddWidget(&t.configForm)
+
+	t.textInputFormPanel.SetContent(&t.textInputForm)
+	t.textInputFormPanel.SetAutoBorder(true)
+	t.textInputFormPanel.SetContentConstraints(basicwidget.PanelContentConstraintsFixedWidth)
 
 	v, ok := context.Env(t, modelKeyModel)
 	if !ok {
@@ -54,31 +63,31 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 	}
 	model := v.(*Model)
 
-	imgAlignStart, err := theImageCache.GetMonochrome("format_align_left", context.ColorMode())
+	imgAlignStart, err := theImageLoader.MonochromeImage("format_align_left", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignCenter, err := theImageCache.GetMonochrome("format_align_center", context.ColorMode())
+	imgAlignCenter, err := theImageLoader.MonochromeImage("format_align_center", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignEnd, err := theImageCache.GetMonochrome("format_align_right", context.ColorMode())
+	imgAlignEnd, err := theImageLoader.MonochromeImage("format_align_right", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignTop, err := theImageCache.GetMonochrome("vertical_align_top", context.ColorMode())
+	imgAlignTop, err := theImageLoader.MonochromeImage("vertical_align_top", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignMiddle, err := theImageCache.GetMonochrome("vertical_align_center", context.ColorMode())
+	imgAlignMiddle, err := theImageLoader.MonochromeImage("vertical_align_center", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignBottom, err := theImageCache.GetMonochrome("vertical_align_bottom", context.ColorMode())
+	imgAlignBottom, err := theImageLoader.MonochromeImage("vertical_align_bottom", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgSearch, err := theImageCache.GetMonochrome("search", context.ColorMode())
+	imgSearch, err := theImageLoader.MonochromeImage("search", context.ColorMode())
 	if err != nil {
 		return err
 	}
@@ -98,10 +107,26 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 	t.singleLineTextInput.Widget().TextInput().SetHorizontalAlign(model.TextInputs().HorizontalAlign())
 	t.singleLineTextInput.Widget().TextInput().SetVerticalAlign(model.TextInputs().VerticalAlign())
 	t.singleLineTextInput.Widget().TextInput().SetEditable(model.TextInputs().Editable())
-	t.singleLineTextInput.Widget().TextInput().SetCursorBlinking(model.TextInputs().CursorBlinking())
+	t.singleLineTextInput.Widget().TextInput().SetCaretBlinking(model.TextInputs().IsCaretBlinking())
 	t.singleLineTextInput.Widget().SetContextMenu(true)
 	context.SetEnabled(&t.singleLineTextInput, model.TextInputs().Enabled())
 	t.singleLineTextInput.SetFixedWidth(width)
+
+	t.placeholderText.SetValue("With placeholder")
+	t.placeholderTextInput.Widget().TextInput().OnValueChanged(func(context *guigui.Context, text string, committed bool) {
+		if committed {
+			model.TextInputs().SetPlaceholderText(text)
+		}
+	})
+	t.placeholderTextInput.Widget().TextInput().SetValue(model.TextInputs().PlaceholderText())
+	t.placeholderTextInput.Widget().TextInput().SetPlaceholder("Type something")
+	t.placeholderTextInput.Widget().TextInput().SetHorizontalAlign(model.TextInputs().HorizontalAlign())
+	t.placeholderTextInput.Widget().TextInput().SetVerticalAlign(model.TextInputs().VerticalAlign())
+	t.placeholderTextInput.Widget().TextInput().SetEditable(model.TextInputs().Editable())
+	t.placeholderTextInput.Widget().TextInput().SetCaretBlinking(model.TextInputs().IsCaretBlinking())
+	t.placeholderTextInput.Widget().SetContextMenu(true)
+	context.SetEnabled(&t.placeholderTextInput, model.TextInputs().Enabled())
+	t.placeholderTextInput.SetFixedWidth(width)
 
 	t.errorText.SetValue("With validation")
 	t.errorTextInput.Widget().TextInput().OnValueChanged(func(context *guigui.Context, text string, committed bool) {
@@ -117,7 +142,7 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 	t.errorTextInput.Widget().TextInput().SetHorizontalAlign(model.TextInputs().HorizontalAlign())
 	t.errorTextInput.Widget().TextInput().SetVerticalAlign(model.TextInputs().VerticalAlign())
 	t.errorTextInput.Widget().TextInput().SetEditable(model.TextInputs().Editable())
-	t.errorTextInput.Widget().TextInput().SetCursorBlinking(model.TextInputs().CursorBlinking())
+	t.errorTextInput.Widget().TextInput().SetCaretBlinking(model.TextInputs().IsCaretBlinking())
 	t.errorTextInput.Widget().SetContextMenu(true)
 	context.SetEnabled(&t.errorTextInput, model.TextInputs().Enabled())
 	t.errorTextInput.SetFixedWidth(width)
@@ -126,11 +151,27 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 	t.singleLineWithIconTextInput.Widget().TextInput().SetHorizontalAlign(model.TextInputs().HorizontalAlign())
 	t.singleLineWithIconTextInput.Widget().TextInput().SetVerticalAlign(model.TextInputs().VerticalAlign())
 	t.singleLineWithIconTextInput.Widget().TextInput().SetEditable(model.TextInputs().Editable())
-	t.singleLineWithIconTextInput.Widget().TextInput().SetCursorBlinking(model.TextInputs().CursorBlinking())
+	t.singleLineWithIconTextInput.Widget().TextInput().SetCaretBlinking(model.TextInputs().IsCaretBlinking())
 	t.singleLineWithIconTextInput.Widget().TextInput().SetIcon(imgSearch)
 	t.singleLineWithIconTextInput.Widget().SetContextMenu(true)
 	context.SetEnabled(&t.singleLineWithIconTextInput, model.TextInputs().Enabled())
 	t.singleLineWithIconTextInput.SetFixedWidth(width)
+
+	t.passwordText.SetValue("Password")
+	t.passwordTextInput.Widget().TextInput().OnValueChanged(func(context *guigui.Context, text string, committed bool) {
+		if committed {
+			model.TextInputs().SetPassword(text)
+		}
+	})
+	t.passwordTextInput.Widget().TextInput().SetValue(model.TextInputs().Password())
+	t.passwordTextInput.Widget().TextInput().SetMaskRune('•')
+	t.passwordTextInput.Widget().TextInput().SetHorizontalAlign(model.TextInputs().HorizontalAlign())
+	t.passwordTextInput.Widget().TextInput().SetVerticalAlign(model.TextInputs().VerticalAlign())
+	t.passwordTextInput.Widget().TextInput().SetEditable(model.TextInputs().Editable())
+	t.passwordTextInput.Widget().TextInput().SetCaretBlinking(model.TextInputs().IsCaretBlinking())
+	t.passwordTextInput.Widget().SetContextMenu(true)
+	context.SetEnabled(&t.passwordTextInput, model.TextInputs().Enabled())
+	t.passwordTextInput.SetFixedWidth(width)
 
 	t.multilineText.SetValue("Multiline")
 	t.multilineTextInput.Widget().TextInput().OnValueChanged(func(context *guigui.Context, text string, committed bool) {
@@ -142,9 +183,9 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 	t.multilineTextInput.Widget().TextInput().SetMultiline(true)
 	t.multilineTextInput.Widget().TextInput().SetHorizontalAlign(model.TextInputs().HorizontalAlign())
 	t.multilineTextInput.Widget().TextInput().SetVerticalAlign(model.TextInputs().VerticalAlign())
-	t.multilineTextInput.Widget().TextInput().SetAutoWrap(model.TextInputs().AutoWrap())
+	t.multilineTextInput.Widget().TextInput().SetWrapMode(model.TextInputs().WrapMode())
 	t.multilineTextInput.Widget().TextInput().SetEditable(model.TextInputs().Editable())
-	t.multilineTextInput.Widget().TextInput().SetCursorBlinking(model.TextInputs().CursorBlinking())
+	t.multilineTextInput.Widget().TextInput().SetCaretBlinking(model.TextInputs().IsCaretBlinking())
 	t.multilineTextInput.Widget().SetContextMenu(true)
 	context.SetEnabled(&t.multilineTextInput, model.TextInputs().Enabled())
 	t.multilineTextInput.SetFixedSize(image.Pt(width, 4*u))
@@ -154,7 +195,7 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 	t.inlineTextInput.Widget().SetHorizontalAlign(model.TextInputs().HorizontalAlign())
 	t.inlineTextInput.Widget().TextInput().SetVerticalAlign(model.TextInputs().VerticalAlign())
 	t.inlineTextInput.Widget().TextInput().SetEditable(model.TextInputs().Editable())
-	t.inlineTextInput.Widget().TextInput().SetCursorBlinking(model.TextInputs().CursorBlinking())
+	t.inlineTextInput.Widget().TextInput().SetCaretBlinking(model.TextInputs().IsCaretBlinking())
 	t.inlineTextInput.Widget().SetContextMenu(true)
 	context.SetEnabled(&t.inlineTextInput, model.TextInputs().Enabled())
 	t.inlineTextInput.SetFixedWidth(width)
@@ -165,12 +206,20 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 			SecondaryWidget: &t.singleLineTextInput,
 		},
 		{
+			PrimaryWidget:   &t.placeholderText,
+			SecondaryWidget: &t.placeholderTextInput,
+		},
+		{
 			PrimaryWidget:   &t.errorText,
 			SecondaryWidget: &t.errorTextInput,
 		},
 		{
 			PrimaryWidget:   &t.singleLineWithIconText,
 			SecondaryWidget: &t.singleLineWithIconTextInput,
+		},
+		{
+			PrimaryWidget:   &t.passwordText,
+			SecondaryWidget: &t.passwordTextInput,
 		},
 		{
 			PrimaryWidget:   &t.multilineText,
@@ -233,17 +282,36 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 	})
 	t.verticalAlignSegmentedControl.SelectItemByValue(model.TextInputs().VerticalAlign())
 
-	t.autoWrapText.SetValue("Auto wrap")
-	t.autoWrapToggle.OnValueChanged(func(context *guigui.Context, value bool) {
-		model.TextInputs().SetAutoWrap(value)
+	t.wrapModeText.SetValue("Wrap mode")
+	t.wrapModeSegmentedControl.SetItems([]basicwidget.SegmentedControlItem[basicwidget.WrapMode]{
+		{
+			Text:  "None",
+			Value: basicwidget.WrapModeNone,
+		},
+		{
+			Text:  "Normal",
+			Value: basicwidget.WrapModeNormal,
+		},
+		{
+			Text:  "Anywhere",
+			Value: basicwidget.WrapModeAnywhere,
+		},
 	})
-	t.autoWrapToggle.SetValue(model.TextInputs().AutoWrap())
+	t.wrapModeSegmentedControl.OnItemSelected(func(context *guigui.Context, index int) {
+		item, ok := t.wrapModeSegmentedControl.ItemByIndex(index)
+		if !ok {
+			model.TextInputs().SetWrapMode(basicwidget.WrapModeNormal)
+			return
+		}
+		model.TextInputs().SetWrapMode(item.Value)
+	})
+	t.wrapModeSegmentedControl.SelectItemByValue(model.TextInputs().WrapMode())
 
-	t.cursorBlinkingText.SetValue("Cursor blinking")
-	t.cursorBlinkingToggle.OnValueChanged(func(context *guigui.Context, value bool) {
-		model.TextInputs().SetCursorBlinking(value)
+	t.caretBlinkingText.SetValue("Caret blinking")
+	t.caretBlinkingToggle.OnValueChanged(func(context *guigui.Context, value bool) {
+		model.TextInputs().SetCaretBlinking(value)
 	})
-	t.cursorBlinkingToggle.SetValue(model.TextInputs().CursorBlinking())
+	t.caretBlinkingToggle.SetValue(model.TextInputs().IsCaretBlinking())
 
 	t.editableText.SetValue("Editable")
 	t.editableToggle.OnValueChanged(func(context *guigui.Context, value bool) {
@@ -267,12 +335,12 @@ func (t *TextInputs) Build(context *guigui.Context, adder *guigui.ChildAdder) er
 			SecondaryWidget: &t.verticalAlignSegmentedControl,
 		},
 		{
-			PrimaryWidget:   &t.autoWrapText,
-			SecondaryWidget: &t.autoWrapToggle,
+			PrimaryWidget:   &t.wrapModeText,
+			SecondaryWidget: &t.wrapModeSegmentedControl,
 		},
 		{
-			PrimaryWidget:   &t.cursorBlinkingText,
-			SecondaryWidget: &t.cursorBlinkingToggle,
+			PrimaryWidget:   &t.caretBlinkingText,
+			SecondaryWidget: &t.caretBlinkingToggle,
 		},
 		{
 			PrimaryWidget:   &t.editableText,
@@ -292,10 +360,8 @@ func (t *TextInputs) Layout(context *guigui.Context, widgetBounds *guigui.Widget
 	t.layoutItems = slices.Delete(t.layoutItems, 0, len(t.layoutItems))
 	t.layoutItems = append(t.layoutItems,
 		guigui.LinearLayoutItem{
-			Widget: &t.textInputForm,
-		},
-		guigui.LinearLayoutItem{
-			Size: guigui.FlexibleSize(1),
+			Widget: &t.textInputFormPanel,
+			Size:   guigui.FlexibleSize(1),
 		},
 		guigui.LinearLayoutItem{
 			Widget: &t.configForm,

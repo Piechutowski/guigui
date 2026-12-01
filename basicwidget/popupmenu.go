@@ -5,7 +5,6 @@ package basicwidget
 
 import (
 	"image"
-	"image/color"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
@@ -19,13 +18,14 @@ var (
 
 type PopupMenuItem[T comparable] struct {
 	Text         string
-	TextColor    color.Color
+	TextStyle    ItemTextStyle
 	Header       bool
 	Content      guigui.Widget
 	KeyText      string
 	Unselectable bool
 	Border       bool
 	Disabled     bool
+	Checked      bool
 	Value        T
 }
 
@@ -39,6 +39,8 @@ type PopupMenu[T comparable] struct {
 
 	minWidth int
 
+	buttonInputReceptiveWhileUnfocused bool
+
 	onItemSelected func(context *guigui.Context, index int)
 }
 
@@ -46,8 +48,20 @@ func (p *PopupMenu[T]) OnItemSelected(f func(context *guigui.Context, index int)
 	guigui.SetEventHandler(p, popupMenuEventItemSelected, f)
 }
 
-func (p *PopupMenu[T]) SetCheckmarkIndex(index int) {
-	p.list.Widget().SetCheckmarkIndex(index)
+func (p *PopupMenu[T]) OnClose(f func(context *guigui.Context, reason PopupCloseReason)) {
+	p.popup.OnClose(f)
+}
+
+// SetReservesCheckmarkSpace sets whether the popup menu reserves space for the
+// checkmark column even when no item is currently checked. This keeps item
+// widths and positions stable across check-state changes.
+//
+// Items can independently toggle [PopupMenuItem.Checked] to render a checkmark.
+// The column is automatically reserved when at least one item is checked, so
+// this setter is only needed when no items are currently checked but might be
+// in the future.
+func (p *PopupMenu[T]) SetReservesCheckmarkSpace(reserves bool) {
+	p.list.Widget().SetReservesCheckmarkSpace(reserves)
 }
 
 func (p *PopupMenu[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -55,6 +69,16 @@ func (p *PopupMenu[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) 
 
 	list := p.list.Widget()
 	list.SetStyle(ListStyleMenu)
+
+	// A modeless popup menu keeps focus on another widget, so its own key
+	// handlers (Escape here, navigation in the list) must receive button input
+	// while unfocused. Mark only those handlers self-only receptive rather than
+	// the whole subtree, so a focus-driven widget in an item's Content is not
+	// affected.
+	receptive := p.buttonInputReceptiveWhileUnfocused && p.IsOpen()
+	context.SetButtonInputReceptive(p, receptive)
+	list.setButtonInputReceptiveWhileUnfocused(receptive)
+
 	if p.onItemSelected == nil {
 		p.onItemSelected = func(context *guigui.Context, index int) {
 			p.popup.SetOpen(false)
@@ -131,6 +155,10 @@ func (p *PopupMenu[T]) setModal(modal bool) {
 	p.popup.SetModal(modal)
 }
 
+func (p *PopupMenu[T]) setButtonInputReceptiveWhileUnfocused(receptive bool) {
+	p.buttonInputReceptiveWhileUnfocused = receptive
+}
+
 func (p *PopupMenu[T]) setMinWidth(minWidth int) {
 	p.minWidth = minWidth
 }
@@ -161,13 +189,14 @@ func (p *PopupMenu[T]) updateListItems() {
 	for i, item := range p.items {
 		// Copy each member one by one to avoid runtime.duffcopy.
 		p.listItems[i].Text = item.Text
-		p.listItems[i].TextColor = item.TextColor
+		p.listItems[i].TextStyle = item.TextStyle
 		p.listItems[i].Header = item.Header
 		p.listItems[i].Content = item.Content
 		p.listItems[i].KeyText = item.KeyText
 		p.listItems[i].Unselectable = item.Unselectable
 		p.listItems[i].Border = item.Border
 		p.listItems[i].Disabled = item.Disabled
+		p.listItems[i].Checked = item.Checked
 		p.listItems[i].Value = item.Value
 	}
 	p.list.Widget().SetItems(p.listItems)

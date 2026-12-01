@@ -13,7 +13,6 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
@@ -155,7 +154,7 @@ func (s *Slider) SetStepUint64(step uint64) {
 	s.abstractNumberInput.SetStepUint64(step)
 }
 
-func (s *Slider) WriteStateKey(w *guigui.StateKeyWriter) {
+func (s *Slider) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	s.abstractNumberInput.writeStateKey(w)
 	w.WriteBool(s.snapOnly)
 	w.WriteBool(s.dragging)
@@ -167,7 +166,7 @@ func (s *Slider) SetSnapOnly(snapOnly bool) {
 }
 
 func (s *Slider) hasSnaps() bool {
-	return s.abstractNumberInput.stepSet
+	return s.abstractNumberInput.stepSet && s.abstractNumberInput.step.Sign() > 0
 }
 
 // roundDivBigInt sets z = round(x / y) with half-away-from-zero rounding.
@@ -288,9 +287,8 @@ func (s *Slider) setValue(context *guigui.Context, widgetBounds *guigui.WidgetBo
 	c := image.Pt(ebiten.CursorPosition())
 
 	var v big.Int
-	if s.snapOnly && s.hasSnaps() && s.abstractNumberInput.step.Sign() > 0 {
-		// Pick the snap whose tick is nearest to the cursor. Floor-dividing the
-		// continuous value shrinks the last snap's click zone to one pixel.
+	if s.snapOnly && s.hasSnaps() {
+		// Pick the snap whose tick is nearest the cursor.
 		step := &s.abstractNumberInput.step
 		var num, tmp big.Int
 		num.Sub(max, min)
@@ -308,9 +306,13 @@ func (s *Slider) setValue(context *guigui.Context, widgetBounds *guigui.WidgetBo
 		v.Mul(&snapIndex, step)
 		v.Add(&v, min)
 	} else {
-		v.Sub(max, min)
-		v.Mul(&v, big.NewInt(int64(c.X-originX)))
-		v.Div(&v, big.NewInt(barWidth))
+		// Round to the nearest integer so each integer value's click zone is
+		// centered on its tick. Truncating would push every zone to the left,
+		// shrinking the rightmost value's zone to a sliver at the bar end.
+		var num big.Int
+		num.Sub(max, min)
+		num.Mul(&num, big.NewInt(int64(c.X-originX)))
+		roundDivBigInt(&v, &num, big.NewInt(barWidth))
 		v.Add(&v, originValue)
 	}
 	s.abstractNumberInput.SetValueBigInt(&v, true)
@@ -371,28 +373,20 @@ func (s *Slider) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds
 	}
 	barX2 := b.Max.X - sliderThumbRadius(context)*3/4
 
-	bgColorOn := draw.Color(context.ColorMode(), draw.SemanticColorAccent, 0.5)
-	bgColorOff := draw.Color(context.ColorMode(), draw.SemanticColorBase, 0.8)
-	if !context.IsEnabled(s) {
-		bgColorOn = bgColorOff
-	}
+	fillColor := draw.TrackFillColor(context.ColorMode(), context.IsEnabled(s))
+	trackColor := draw.TrackColor(context.ColorMode(), false, false)
 
 	if barX0 < barX1 {
 		b := image.Rect(barX0, barY0, barX1, barY1)
-		basicwidgetdraw.DrawRoundedRect(context, dst, b, bgColorOn, r)
-
-		if !context.IsEnabled(s) {
-			borderClr1, borderClr2 := basicwidgetdraw.BorderColors(context.ColorMode(), basicwidgetdraw.RoundedRectBorderTypeInset)
-			basicwidgetdraw.DrawRoundedRectBorder(context, dst, b, borderClr1, borderClr2, r, float32(1*context.Scale()), basicwidgetdraw.RoundedRectBorderTypeInset)
-		}
+		draw.DrawRoundedRect(context, dst, b, fillColor, r)
 	}
 
 	if barX1 < barX2 {
 		b := image.Rect(barX1, barY0, barX2, barY1)
-		basicwidgetdraw.DrawRoundedRect(context, dst, b, bgColorOff, r)
+		draw.DrawRoundedRect(context, dst, b, trackColor, r)
 
-		borderClr1, borderClr2 := basicwidgetdraw.BorderColors(context.ColorMode(), basicwidgetdraw.RoundedRectBorderTypeInset)
-		basicwidgetdraw.DrawRoundedRectBorder(context, dst, b, borderClr1, borderClr2, r, float32(1*context.Scale()), basicwidgetdraw.RoundedRectBorderTypeInset)
+		borderClr1, borderClr2 := draw.BorderColors(context.ColorMode(), draw.RoundedRectBorderTypeInset)
+		draw.DrawRoundedRectBorder(context, dst, b, borderClr1, borderClr2, r, float32(1*context.Scale()), draw.RoundedRectBorderTypeInset)
 	}
 
 	// Draw gauge marks at snap positions.
@@ -409,7 +403,7 @@ func (s *Slider) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds
 		barTop := float32(barY0)
 		barBottom := float32(barY1)
 
-		tickColor := draw.Color(context.ColorMode(), draw.SemanticColorBase, 0.7)
+		tickColor := draw.SliderTickColor(context.ColorMode())
 		tickWidth := float32(2 * context.Scale())
 		tickHeight := float32(radius) / 2
 
@@ -440,19 +434,19 @@ func (s *Slider) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds
 
 	if thumbBounds := s.thumbBounds(context, widgetBounds); !thumbBounds.Empty() {
 		cm := context.ColorMode()
-		thumbColor := basicwidgetdraw.ThumbColor(context.ColorMode(), context.IsEnabled(s))
+		thumbColor := draw.ThumbColor(cm, context.IsEnabled(s))
 		if s.isActive(context, widgetBounds) {
-			thumbColor = draw.Color2(cm, draw.SemanticColorBase, 0.95, 0.55)
+			thumbColor = draw.ThumbPressedColor(cm)
 		} else if s.canPress(context, widgetBounds) {
-			thumbColor = draw.Color2(cm, draw.SemanticColorBase, 0.975, 0.575)
+			thumbColor = draw.ThumbHoveredColor(cm)
 		}
-		thumbClr1, thumbClr2 := basicwidgetdraw.BorderColors(context.ColorMode(), basicwidgetdraw.RoundedRectBorderTypeOutset)
+		thumbClr1, thumbClr2 := draw.BorderColors(context.ColorMode(), draw.RoundedRectBorderTypeOutset)
 		r := thumbBounds.Dy() / 2
 		if s.hasSnaps() {
 			r = thumbBounds.Dx() / 2
 		}
-		basicwidgetdraw.DrawRoundedRect(context, dst, thumbBounds, thumbColor, r)
-		basicwidgetdraw.DrawRoundedRectBorder(context, dst, thumbBounds, thumbClr1, thumbClr2, r, float32(1*context.Scale()), basicwidgetdraw.RoundedRectBorderTypeOutset)
+		draw.DrawRoundedRect(context, dst, thumbBounds, thumbColor, r)
+		draw.DrawRoundedRectBorder(context, dst, thumbBounds, thumbClr1, thumbClr2, r, float32(1*context.Scale()), draw.RoundedRectBorderTypeOutset)
 	}
 }
 

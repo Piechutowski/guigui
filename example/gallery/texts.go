@@ -21,8 +21,8 @@ type Texts struct {
 	horizontalAlignSegmentedControl basicwidget.SegmentedControl[basicwidget.HorizontalAlign]
 	verticalAlignText               basicwidget.Text
 	verticalAlignSegmentedControl   basicwidget.SegmentedControl[basicwidget.VerticalAlign]
-	autoWrapText                    basicwidget.Text
-	autoWrapToggle                  basicwidget.Toggle
+	wrapModeText                    basicwidget.Text
+	wrapModeSegmentedControl        basicwidget.SegmentedControl[basicwidget.WrapMode]
 	ellipsisText                    basicwidget.Text
 	ellipsisToggle                  basicwidget.Toggle
 	boldText                        basicwidget.Text
@@ -46,27 +46,27 @@ func (t *Texts) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	}
 	model := v.(*Model)
 
-	imgAlignStart, err := theImageCache.GetMonochrome("format_align_left", context.ColorMode())
+	imgAlignStart, err := theImageLoader.MonochromeImage("format_align_left", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignCenter, err := theImageCache.GetMonochrome("format_align_center", context.ColorMode())
+	imgAlignCenter, err := theImageLoader.MonochromeImage("format_align_center", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignEnd, err := theImageCache.GetMonochrome("format_align_right", context.ColorMode())
+	imgAlignEnd, err := theImageLoader.MonochromeImage("format_align_right", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignTop, err := theImageCache.GetMonochrome("vertical_align_top", context.ColorMode())
+	imgAlignTop, err := theImageLoader.MonochromeImage("vertical_align_top", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignMiddle, err := theImageCache.GetMonochrome("vertical_align_center", context.ColorMode())
+	imgAlignMiddle, err := theImageLoader.MonochromeImage("vertical_align_center", context.ColorMode())
 	if err != nil {
 		return err
 	}
-	imgAlignBottom, err := theImageCache.GetMonochrome("vertical_align_bottom", context.ColorMode())
+	imgAlignBottom, err := theImageLoader.MonochromeImage("vertical_align_bottom", context.ColorMode())
 	if err != nil {
 		return err
 	}
@@ -121,11 +121,30 @@ func (t *Texts) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	})
 	t.verticalAlignSegmentedControl.SelectItemByValue(model.Texts().VerticalAlign())
 
-	t.autoWrapText.SetValue("Auto wrap")
-	t.autoWrapToggle.OnValueChanged(func(context *guigui.Context, value bool) {
-		model.Texts().SetAutoWrap(value)
+	t.wrapModeText.SetValue("Wrap mode")
+	t.wrapModeSegmentedControl.SetItems([]basicwidget.SegmentedControlItem[basicwidget.WrapMode]{
+		{
+			Text:  "None",
+			Value: basicwidget.WrapModeNone,
+		},
+		{
+			Text:  "Normal",
+			Value: basicwidget.WrapModeNormal,
+		},
+		{
+			Text:  "Anywhere",
+			Value: basicwidget.WrapModeAnywhere,
+		},
 	})
-	t.autoWrapToggle.SetValue(model.Texts().AutoWrap())
+	t.wrapModeSegmentedControl.OnItemSelected(func(context *guigui.Context, index int) {
+		item, ok := t.wrapModeSegmentedControl.ItemByIndex(index)
+		if !ok {
+			model.Texts().SetWrapMode(basicwidget.WrapModeNormal)
+			return
+		}
+		model.Texts().SetWrapMode(item.Value)
+	})
+	t.wrapModeSegmentedControl.SelectItemByValue(model.Texts().WrapMode())
 
 	t.ellipsisText.SetValue("Ellipsis")
 	t.ellipsisToggle.OnValueChanged(func(context *guigui.Context, value bool) {
@@ -161,8 +180,8 @@ func (t *Texts) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 			SecondaryWidget: &t.verticalAlignSegmentedControl,
 		},
 		{
-			PrimaryWidget:   &t.autoWrapText,
-			SecondaryWidget: &t.autoWrapToggle,
+			PrimaryWidget:   &t.wrapModeText,
+			SecondaryWidget: &t.wrapModeSegmentedControl,
 		},
 		{
 			PrimaryWidget:   &t.ellipsisText,
@@ -185,8 +204,10 @@ func (t *Texts) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	t.sampleText.SetMultiline(true)
 	t.sampleText.SetHorizontalAlign(model.Texts().HorizontalAlign())
 	t.sampleText.SetVerticalAlign(model.Texts().VerticalAlign())
-	t.sampleText.SetAutoWrap(model.Texts().AutoWrap())
-	t.sampleText.SetBold(model.Texts().Bold())
+	t.sampleText.SetWrapMode(model.Texts().WrapMode())
+	var style basicwidget.TextStyle
+	style.SetBold(model.Texts().Bold())
+	t.sampleText.SetBaseStyle(&style)
 	t.sampleText.SetSelectable(model.Texts().Selectable())
 	t.sampleText.SetEditable(model.Texts().Editable())
 	if model.Texts().Ellipsis() {

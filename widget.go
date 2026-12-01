@@ -48,7 +48,7 @@ type Widget interface {
 	// HandleButtonInput is called when any of the following conditions is met:
 	//   - The widget is focused or has a focused descendant.
 	//   - The widget is button-input-receptive (see [Context.SetButtonInputReceptive]).
-	//   - An ancestor of the widget is focused or button-input-receptive.
+	//   - An ancestor of the widget is focused.
 	//
 	// When a widget is only an ancestor of a button-input-receptive widget
 	// (but is not itself focused or receptive), the framework traverses into its
@@ -71,7 +71,7 @@ type Widget interface {
 
 	// Measure returns the preferred size of the widget given the constraints.
 	// The returned value is advisory; the parent performing layout is not obligated to use it.
-	// The constraints may specify fixed width and/or height that the widget should respect.
+	// The constraints may specify a fixed width or a fixed height that the widget should respect.
 	Measure(context *Context, constraints Constraints) image.Point
 
 	// WriteStateKey writes a summary of the widget state relevant to rebuilding
@@ -83,7 +83,7 @@ type Widget interface {
 	//
 	// Write nothing to opt out; widgets that opt out must continue to call
 	// [RequestRebuild] explicitly for state that warrants a rebuild.
-	WriteStateKey(w *StateKeyWriter)
+	WriteStateKey(context *Context, w *StateKeyWriter)
 
 	copyCheck()
 	widgetState() *widgetState

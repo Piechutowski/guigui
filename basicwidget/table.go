@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"github.com/guigui-gui/guigui"
@@ -42,6 +43,7 @@ type TableRow[T comparable] struct {
 	Cells        []TableCell
 	Unselectable bool
 	Movable      bool
+	Checked      bool
 	Value        T
 }
 
@@ -50,13 +52,9 @@ func (t *TableRow[T]) selectable() bool {
 }
 
 type TableCell struct {
-	Text                string
-	TextColor           color.Color
-	TextHorizontalAlign HorizontalAlign
-	TextVerticalAlign   VerticalAlign
-	TextBold            bool
-	TextTabular         bool
-	Content             guigui.Widget
+	Text      string
+	TextStyle ItemTextStyle
+	Content   guigui.Widget
 }
 
 func (t *Table[T]) SetColumns(columns []TableColumn) {
@@ -64,16 +62,39 @@ func (t *Table[T]) SetColumns(columns []TableColumn) {
 	t.columns = append(t.columns, columns...)
 }
 
+func (t *Table[T]) SetMultiSelection(multi bool) {
+	t.list.SetMultiSelection(multi)
+}
+
+func (t *Table[T]) SetUnfocusedSelectionVisible(visible bool) {
+	t.list.SetUnfocusedSelectionVisible(visible)
+}
+
+func (t *Table[T]) SetItemHeight(height int) {
+	t.list.SetItemHeight(height)
+}
+
 func (t *Table[T]) OnItemSelected(f func(context *guigui.Context, index int)) {
 	t.list.OnItemSelected(f)
+}
+
+func (t *Table[T]) OnItemsSelected(f func(context *guigui.Context, indices []int)) {
+	t.list.OnItemsSelected(f)
 }
 
 func (t *Table[T]) OnItemsMoved(f func(context *guigui.Context, from, count, to int)) {
 	t.list.OnItemsMoved(f)
 }
 
-func (t *Table[T]) SetCheckmarkIndex(index int) {
-	t.list.SetCheckmarkIndex(index)
+func (t *Table[T]) OnItemsCanMove(f func(context *guigui.Context, from, count, to int) bool) {
+	t.list.OnItemsCanMove(f)
+}
+
+// SetReservesCheckmarkSpace sets whether the table reserves space for the
+// checkmark column even when no row is currently checked. See
+// [List.SetReservesCheckmarkSpace] for details.
+func (t *Table[T]) SetReservesCheckmarkSpace(reserves bool) {
+	t.list.SetReservesCheckmarkSpace(reserves)
 }
 
 func (t *Table[T]) SetFooterHeight(height int) {
@@ -103,6 +124,10 @@ func (t *Table[T]) CellBounds(rowIndex, colIndex int) image.Rectangle {
 		Min: image.Pt(x, itemBounds.Min.Y),
 		Max: image.Pt(x+t.columnWidthsInPixels[colIndex], itemBounds.Max.Y),
 	}
+}
+
+func (t *Table[T]) IsItemInViewport(index int) bool {
+	return t.list.IsItemInViewport(index)
 }
 
 // IsItemAvailable reports whether the item at the given index is available in the list
@@ -189,8 +214,16 @@ func tableHeaderHeight(context *guigui.Context) int {
 	return u
 }
 
+func (t *Table[T]) SelectedItemCount() int {
+	return t.list.SelectedItemCount()
+}
+
 func (t *Table[T]) SelectedItemIndex() int {
 	return t.list.SelectedItemIndex()
+}
+
+func (t *Table[T]) AppendSelectedItemIndices(indices []int) []int {
+	return t.list.AppendSelectedItemIndices(indices)
 }
 
 func (t *Table[T]) SelectedItem() (TableRow[T], bool) {
@@ -205,6 +238,15 @@ func (t *Table[T]) ItemByIndex(index int) (TableRow[T], bool) {
 		return TableRow[T]{}, false
 	}
 	return t.tableRowWidgets.At(index).row, true
+}
+
+func (t *Table[T]) IndexByValue(value T) int {
+	for i := range t.tableRowWidgets.Len() {
+		if t.tableRowWidgets.At(i).row.Value == value {
+			return i
+		}
+	}
+	return -1
 }
 
 func (t *Table[T]) SetItems(items []TableRow[T]) {
@@ -225,8 +267,20 @@ func (t *Table[T]) SelectItemByIndex(index int) {
 	t.list.SelectItemByIndex(index)
 }
 
+func (t *Table[T]) SelectItemsByIndices(indices []int) {
+	t.list.SelectItemsByIndices(indices)
+}
+
+func (t *Table[T]) SelectAllItems() {
+	t.list.SelectAllItems()
+}
+
 func (t *Table[T]) SelectItemByValue(value T) {
 	t.list.SelectItemByValue(value)
+}
+
+func (t *Table[T]) SelectItemsByValues(values []T) {
+	t.list.SelectItemsByValues(values)
 }
 
 func (t *Table[T]) JumpToItemByIndex(index int) {
@@ -235,6 +289,31 @@ func (t *Table[T]) JumpToItemByIndex(index int) {
 
 func (t *Table[T]) EnsureItemVisibleByIndex(index int) {
 	t.list.EnsureItemVisibleByIndex(index)
+}
+
+func (t *Table[T]) ForceEnsureItemVisibleByIndex(index int) {
+	t.list.ForceEnsureItemVisibleByIndex(index)
+}
+
+// ScrollPosition returns a snapshot of the current scroll position, restorable
+// with [Table.SetScrollPosition] or [Table.ForceSetScrollPosition].
+func (t *Table[T]) ScrollPosition() ListScrollPosition {
+	return t.list.ScrollPosition()
+}
+
+// SetScrollPosition scrolls to the given position with animation.
+func (t *Table[T]) SetScrollPosition(position ListScrollPosition) {
+	t.list.SetScrollPosition(position)
+}
+
+// ForceSetScrollPosition scrolls to the given position without animation.
+func (t *Table[T]) ForceSetScrollPosition(position ListScrollPosition) {
+	t.list.ForceSetScrollPosition(position)
+}
+
+// OnScroll sets the handler invoked when the scroll position changes.
+func (t *Table[T]) OnScroll(callback func(context *guigui.Context, position ListScrollPosition)) {
+	t.list.OnScroll(callback)
 }
 
 func (t *Table[T]) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {
@@ -247,6 +326,12 @@ type tableRowWidget[T comparable] struct {
 	row   TableRow[T]
 	table *Table[T]
 	texts guigui.WidgetSlice[*Text]
+
+	// resolvedTextColor is the color the cells' texts are drawn in, resolved
+	// from the color type the parent list provides at
+	// [tableRowWidget.Layout]. A cell's own color takes precedence, and a nil
+	// color leaves the color to the theme.
+	resolvedTextColor color.Color
 
 	linearLayoutItems     []guigui.LinearLayoutItem
 	textColumnLayouts     []guigui.LinearLayout
@@ -266,12 +351,21 @@ func (t *tableRowWidget[T]) ensureTexts() {
 		txt := t.texts.At(i)
 		txt.SetValue(cell.Text)
 		// Color is adjusted at Layout.
-		txt.SetHorizontalAlign(cell.TextHorizontalAlign)
-		txt.SetVerticalAlign(cell.TextVerticalAlign)
-		txt.SetBold(cell.TextBold)
-		txt.SetTabular(cell.TextTabular)
-		txt.SetAutoWrap(true)
+		txt.SetHorizontalAlign(cell.TextStyle.HorizontalAlign)
+		txt.SetVerticalAlign(cell.TextStyle.VerticalAlign)
+		t.setCellTextBaseStyle(i)
+		txt.SetWrapMode(cell.TextStyle.WrapMode)
 	}
+}
+
+// setCellTextBaseStyle sets the base style of the text of the cell at index.
+func (t *tableRowWidget[T]) setCellTextBaseStyle(index int) {
+	cell := t.row.Cells[index]
+	style := cell.TextStyle.Style
+	if clr, _ := style.Color(); clr == nil && t.resolvedTextColor != nil {
+		style.SetColor(t.resolvedTextColor)
+	}
+	t.texts.At(index).SetBaseStyle(&style)
 }
 
 func (t *tableRowWidget[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -288,7 +382,7 @@ func (t *tableRowWidget[T]) Build(context *guigui.Context, adder *guigui.ChildAd
 
 func (t *tableRowWidget[T]) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds, layouter *guigui.ChildLayouter) {
 	t.linearLayoutItems = slices.Delete(t.linearLayoutItems, 0, len(t.linearLayoutItems))
-	t.textColumnLayouts = t.textColumnLayouts[:0]
+	t.textColumnLayouts = slices.Delete(t.textColumnLayouts, 0, len(t.textColumnLayouts))
 	t.textColumnLayoutItems = slices.Delete(t.textColumnLayoutItems, 0, len(t.textColumnLayoutItems))
 	for i := range t.table.columnWidthsInPixels {
 		if i < len(t.row.Cells) && t.row.Cells[i].Content != nil {
@@ -324,16 +418,12 @@ func (t *tableRowWidget[T]) Layout(context *guigui.Context, widgetBounds *guigui
 	// Set text colors based on the list item color type provided by the parent list widget.
 	if v, ok := context.Env(t, EnvKeyListItemColorType); ok {
 		ct := v.(ListItemColorType)
-		clr := ct.TextColor(context)
-		for i, cell := range t.row.Cells {
+		t.resolvedTextColor = ct.TextColor(context)
+		for i := range t.row.Cells {
 			if i >= t.texts.Len() {
 				break
 			}
-			if cell.TextColor != nil {
-				t.texts.At(i).SetColor(cell.TextColor)
-			} else {
-				t.texts.At(i).SetColor(clr)
-			}
+			t.setCellTextBaseStyle(i)
 		}
 	}
 }
@@ -377,6 +467,7 @@ func (t *tableRowWidget[T]) listItem() ListItem[T] {
 		Content:      t,
 		Unselectable: !t.selectable(),
 		Movable:      t.row.Movable,
+		Checked:      t.row.Checked,
 		Value:        t.row.Value,
 	}
 }
@@ -429,6 +520,25 @@ func (t *tableHeader[T]) Layout(context *guigui.Context, widgetBounds *guigui.Wi
 	}
 }
 
+func (t *tableHeader[T]) HandlePointingInput(context *guigui.Context, widgetBounds *guigui.WidgetBounds) guigui.HandleInputResult {
+	if !widgetBounds.IsHitAtCursor() {
+		return guigui.HandleInputResult{}
+	}
+	// The bounds cover the whole table. Only the header strip is handled here.
+	if _, y := ebiten.CursorPosition(); y >= widgetBounds.Bounds().Min.Y+tableHeaderHeight(context) {
+		return guigui.HandleInputResult{}
+	}
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+		t.table.list.focus(context)
+		return guigui.HandleInputByWidget(t)
+	}
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight) {
+		// Give a chance to a parent widget to handle the right click e.g. to open a context menu.
+		t.table.list.focus(context)
+	}
+	return guigui.HandleInputResult{}
+}
+
 func (t *tableHeader[T]) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
 	if len(t.table.columnWidthsInPixels) <= 1 {
 		return
@@ -444,10 +554,7 @@ func (t *tableHeader[T]) Draw(context *guigui.Context, widgetBounds *guigui.Widg
 		x1 := x0
 		y0 := float32(b.Min.Y + u/4)
 		y1 := float32(b.Min.Y + tableHeaderHeight(context) - u/4)
-		clr := draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.9, 0.4)
-		if !context.IsEnabled(t) {
-			clr = draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.8, 0.3)
-		}
+		clr := draw.HeaderSeparatorColor(context.ColorMode(), context.IsEnabled(t))
 		vector.StrokeLine(dst, x0, y0, x1, y1, float32(context.Scale()), clr, false)
 	}
 }

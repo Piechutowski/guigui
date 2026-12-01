@@ -4,26 +4,30 @@
 package basicwidget
 
 import (
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
+	"image/color"
+
 	"github.com/hajimehoshi/ebiten/v2"
 
 	"github.com/guigui-gui/guigui"
+	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
 type Background struct {
 	guigui.DefaultWidget
 
-	semanticColor basicwidgetdraw.SemanticColor
+	tint color.Color
 }
 
-func (b *Background) SetSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	if b.semanticColor == semanticColor {
-		return
-	}
-	b.semanticColor = semanticColor
-	guigui.RequestRedraw(b)
+func (b *Background) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
+	writeColor(w, b.tint)
+}
+
+// SetTintColor sets the color the background derives its fill from.
+// A nil tint restores the default fill.
+func (b *Background) SetTintColor(tint color.Color) {
+	b.tint = tint
 }
 
 func (b *Background) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
-	dst.Fill(basicwidgetdraw.BackgroundColorFromSemanticColor(context.ColorMode(), b.semanticColor))
+	dst.Fill(draw.BackgroundColorFromTint(context.ColorMode(), b.tint))
 }

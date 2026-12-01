@@ -4,28 +4,20 @@
 package basicwidget
 
 import (
-	"bytes"
 	"image"
 	"image/color"
 	"io"
-	"log/slog"
-	"math"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/exp/textinput"
-	"github.com/hajimehoshi/ebiten/v2/inpututil"
-	"github.com/hajimehoshi/ebiten/v2/text/v2"
-	"github.com/zeebo/xxh3"
 	"golang.org/x/text/language"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
+	"github.com/guigui-gui/guigui/basicwidget/internal/textstyle"
 	"github.com/guigui-gui/guigui/basicwidget/internal/textutil"
-	"github.com/guigui-gui/guigui/internal/clipboard"
+	"github.com/guigui-gui/guigui/basicwidget/internal/textwidget"
 )
 
 type HorizontalAlign int
@@ -46,99 +38,85 @@ const (
 	VerticalAlignBottom VerticalAlign = VerticalAlign(textutil.VerticalAlignBottom)
 )
 
-var (
-	textEventValueChanged guigui.EventKey = guigui.GenerateEventKey()
-	textEventScrollDelta  guigui.EventKey = guigui.GenerateEventKey()
+// WrapMode selects how visual lines wrap when text exceeds the available width.
+type WrapMode int
+
+const (
+	// WrapModeNone disables automatic wrapping; content extends past the
+	// available width and only the explicit hard line breaks in the source
+	// text introduce new visual lines.
+	WrapModeNone WrapMode = WrapMode(textutil.WrapModeNone)
+
+	// WrapModeNormal wraps at Unicode line break opportunities. These
+	// coincide with word boundaries in most cases, but not always.
+	WrapModeNormal WrapMode = WrapMode(textutil.WrapModeNormal)
+
+	// WrapModeAnywhere wraps at any grapheme cluster boundary, breaking
+	// inside words when needed to fit the available width.
+	WrapModeAnywhere WrapMode = WrapMode(textutil.WrapModeAnywhere)
 )
 
-func isMouseButtonRepeating(button ebiten.MouseButton) bool {
-	if !ebiten.IsMouseButtonPressed(button) {
-		return false
-	}
-	return repeat(inpututil.MouseButtonPressDuration(button))
+// LineHeightMode selects how a visual line's height responds to the font
+// sizes on it.
+type LineHeightMode int
+
+const (
+	// LineHeightModeFixed gives every visual line the same height. Text
+	// larger than the line height overflows into the adjacent lines.
+	LineHeightModeFixed LineHeightMode = LineHeightMode(textutil.LineHeightModeFixed)
+
+	// LineHeightModeFlexible sizes each visual line to fit the largest font
+	// on it: the line height and the baseline scale by the ratio of that
+	// font's size to the base font size.
+	LineHeightModeFlexible LineHeightMode = LineHeightMode(textutil.LineHeightModeFlexible)
+)
+
+// ItemTextStyle bundles the styling attributes applied to the fallback text
+// rendered when a widget's Content is nil.
+type ItemTextStyle struct {
+	// Style is the base style of the text. A widget can override the
+	// properties it owns, such as the text color of a selected item.
+	Style TextStyle
+
+	HorizontalAlign HorizontalAlign
+	VerticalAlign   VerticalAlign
+	WrapMode        WrapMode
 }
 
-func isKeyRepeating(key ebiten.Key) bool {
-	if !ebiten.IsKeyPressed(key) {
-		return false
-	}
-	return repeat(inpututil.KeyPressDuration(key))
+func (s *ItemTextStyle) writeStateKey(w *guigui.StateKeyWriter) {
+	s.Style.writeStateKey(w)
+	w.WriteUint64(uint64(s.HorizontalAlign))
+	w.WriteUint64(uint64(s.VerticalAlign))
+	w.WriteUint64(uint64(s.WrapMode))
 }
 
-func repeat(duration int) bool {
-	// duration can be 0 e.g. when pressing Ctrl+A on macOS.
-	// A release event might be sent too quickly after the press event.
-	if duration <= 1 {
-		return true
-	}
-	delay := ebiten.TPS() * 2 / 5
-	if duration < delay {
-		return false
-	}
-	return (duration-delay)%4 == 0
+// equals reports whether s and other have the same styling attributes.
+func (s *ItemTextStyle) equals(other *ItemTextStyle) bool {
+	return s.Style.equals(&other.Style) &&
+		s.HorizontalAlign == other.HorizontalAlign &&
+		s.VerticalAlign == other.VerticalAlign &&
+		s.WrapMode == other.WrapMode
 }
 
+// Text is a widget that shows or edits a text value. It wraps the theme-free
+// [textwidget.Text] core with theme policy: the default text colors, font
+// family resolution, locales, and the placeholder.
 type Text struct {
 	guigui.DefaultWidget
 
-	field             textinput.Field
-	valueBuilder      stringBuilderWithRange
-	valueEqualChecker stringEqualChecker
+	core textwidget.Text
 
-	nextTextSet   bool
-	nextText      string
-	nextSelectAll bool
-	textInited    bool
+	// baseStyle holds the base style set with [Text.SetBaseStyle]. The font
+	// family and the text color are resolved against the theme at
+	// [Text.Build] and handed to the core widget there.
+	baseStyle textstyle.Style
 
-	hAlign        HorizontalAlign
-	vAlign        VerticalAlign
-	color         color.Color
-	semanticColor basicwidgetdraw.SemanticColor
-	transparent   float64
-	locales       []language.Tag
-	scaleMinus1   float64
-	bold          bool
-	tabular       bool
-	tabWidth      float64
+	transparent float64
+	locales     []language.Tag
 
-	selectable       bool
-	editable         bool
-	multiline        bool
-	autoWrap         bool
-	cursorStatic     bool
-	keepTailingSpace bool
-	ellipsisString   string
-
-	selectionDragStartPlus1 int
-	selectionDragEndPlus1   int
-
-	// selectionShiftIndexPlus1 is the index (+1) of the selection that is moved by Shift and arrow keys.
-	selectionShiftIndexPlus1 int
-
-	dragging bool
-
-	clickCount         int
-	lastClickTick      int64
-	lastClickTextIndex int
-
-	cursor textCursor
-
-	tmpClipboard string
-
-	cachedTextSizes       [4][4]cachedTextSizeEntry
-	cachedDefaultTabWidth float64
-	lastFaceCacheKey      faceCacheKey
-	lastScale             float64
-
-	// contentHasher is a reusable xxh3 streaming hasher used by [Text.WriteStateKey]
-	// to fingerprint the current field contents without allocating a string.
-	contentHasher xxh3.Hasher128
-
-	// contentHashCache memoizes the most recently computed hash, keyed by
-	// [textinput.Field.ChangedAt]. While the field has not been mutated, repeated
-	// [Text.WriteStateKey] calls return the cached value without re-hashing.
-	contentHashCache    xxh3.Uint128
-	contentHashCachedAt time.Time
+	// hotspotRangesBuf is scratch for converting the hotspot ranges handed
+	// to the core widget.
+	hotspotRangesBuf []textwidget.TextRange
 
 	// cachedLocalesString is a comparable fingerprint of t.locales, refreshed
 	// only at [Text.SetLocales] (which has a slices.Equal guard). Included in
@@ -146,358 +124,271 @@ type Text struct {
 	// an explicit [guigui.RequestRebuild] call.
 	cachedLocalesString string
 
-	drawOptions textutil.DrawOptions
+	// placeholder is drawn in a subdued color when the value is empty and no
+	// IME composition is active. An empty string disables it.
+	placeholder string
 
-	prevStart              int
-	prevEnd                int
-	paddingForScrollOffset guigui.Padding
+	// fontSize is the font size at scale 1. A non-positive value selects the
+	// default font size ([FontSize]).
+	fontSize float64
 
-	onFocusChanged      func(context *guigui.Context, focused bool)
-	onHandleButtonInput func(context *guigui.Context, widgetBounds *guigui.WidgetBounds) guigui.HandleInputResult
-}
-
-type cachedTextSizeEntry struct {
-	// 0 indicates that the entry is invalid.
-	constraintWidth int
-
-	size image.Point
-}
-
-type textSizeCacheKey int
-
-func newTextSizeCacheKey(autoWrap, bold bool) textSizeCacheKey {
-	var key textSizeCacheKey
-	if autoWrap {
-		key |= 1 << 0
-	}
-	if bold {
-		key |= 1 << 1
-	}
-	return key
+	// lineHeight is the line height at scale 1. A non-positive value selects
+	// the default line height ([LineHeight]).
+	lineHeight float64
 }
 
 // OnValueChanged sets the event handler that is called when the text value changes.
 // The handler receives the current text and whether the change is committed.
-// A committed change occurs when the user presses Enter (for single-line text) or when the text input loses focus.
-// An uncommitted change occurs on every keystroke or text modification during editing.
-// Note that the handler might be called even when the text content has not actually changed.
+// A committed change is a finalized value: the user presses Enter (for single-line
+// text), the text input loses focus, or the value is set programmatically via
+// [Text.ForceSetValue] / [Text.ReadValueFrom] (and equivalent paths on wrapping
+// widgets). An uncommitted change is a mid-flight edit such as IME composition.
+//
+// Pressing Enter on single-line text always dispatches a committed change,
+// even when the value equals the last committed value. Every other path fires
+// only when the text content actually advances: input activity that doesn't
+// modify the text — caret moves, focus changes, IME state replays, a focus-loss
+// commit on an unchanged buffer — does not trigger the handler.
+//
+// An undo or redo also dispatches an uncommitted change when it restores the
+// ranged style overrides alone, with the text itself unchanged. The handler
+// can read the current overrides back via [Text.ReadOverrideStyles].
+//
+// If the handler does not need the text payload, prefer
+// [Text.OnValueChangedWithoutText] to avoid materializing the value on every
+// change.
 func (t *Text) OnValueChanged(f func(context *guigui.Context, text string, committed bool)) {
-	guigui.SetEventHandler(t, textEventValueChanged, f)
+	t.core.OnValueChanged(f)
+}
+
+// OnValueChangedWithoutText sets a handler that fires under the same conditions
+// as [Text.OnValueChanged] but is not given the current text. Use this when the
+// handler only needs to know that the value changed (e.g. to mark a document
+// dirty) so the underlying value is not materialized into a string on every
+// change.
+//
+// The handler can be registered alongside [Text.OnValueChanged]; both fire on
+// the same change.
+func (t *Text) OnValueChangedWithoutText(f func(context *guigui.Context, committed bool)) {
+	t.core.OnValueChangedWithoutText(f)
 }
 
 func (t *Text) OnHandleButtonInput(f func(context *guigui.Context, widgetBounds *guigui.WidgetBounds) guigui.HandleInputResult) {
-	t.onHandleButtonInput = f
+	t.core.OnHandleButtonInput(f)
 }
 
-func (t *Text) onScrollDelta(f func(context *guigui.Context, deltaX, deltaY float64)) {
-	guigui.SetEventHandler(t, textEventScrollDelta, f)
-}
-
-// contentHashForStateKey returns a 128-bit fingerprint of the current field
-// contents, including the active IME composition (matching what [Text.Draw]
-// and [Text.Measure] see).
-func (t *Text) contentHashForStateKey() xxh3.Uint128 {
-	changedAt := t.field.ChangedAt()
-	if changedAt.Equal(t.contentHashCachedAt) {
-		return t.contentHashCache
-	}
-	t.contentHasher.Reset()
-	_ = t.field.WriteTextForRendering(&t.contentHasher)
-	t.contentHashCache = t.contentHasher.Sum128()
-	t.contentHashCachedAt = changedAt
-	return t.contentHashCache
-}
-
-func (t *Text) WriteStateKey(w *guigui.StateKeyWriter) {
-	w.WriteUint64(uint64(t.hAlign))
-	w.WriteUint64(uint64(t.vAlign))
-	hasColor := t.color != nil
-	w.WriteBool(hasColor)
-	if hasColor {
-		r, g, b, a := t.color.RGBA()
-		writeRGBA64(w, color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)})
-	}
-	w.WriteUint64(uint64(t.semanticColor))
+func (t *Text) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
+	var style TextStyle
+	t.ReadBaseStyle(&style)
+	style.writeStateKey(w)
 	w.WriteFloat64(t.transparent)
-	w.WriteFloat64(t.scaleMinus1)
-	w.WriteBool(t.bold)
-	w.WriteBool(t.tabular)
-	w.WriteFloat64(t.tabWidth)
-	w.WriteBool(t.selectable)
-	w.WriteBool(t.editable)
-	w.WriteBool(t.multiline)
-	w.WriteBool(t.autoWrap)
-	w.WriteBool(t.keepTailingSpace)
-	w.WriteString(t.ellipsisString)
-	writePadding(w, t.paddingForScrollOffset)
-	selStart, selEnd := t.field.Selection()
-	w.WriteInt(selStart)
-	w.WriteInt(selEnd)
-	w.WriteBool(t.field.IsFocused())
+	w.WriteString(t.placeholder)
 	w.WriteString(t.cachedLocalesString)
-	ch := t.contentHashForStateKey()
-	w.WriteUint64(ch.Lo)
-	w.WriteUint64(ch.Hi)
-}
-
-func (t *Text) resetCachedTextSize() {
-	clear(t.cachedTextSizes[:])
-	t.cachedDefaultTabWidth = 0
-}
-
-func (t *Text) canHaveCursor() bool {
-	return t.selectable || t.editable
+	w.WriteFloat64(t.fontSize)
+	w.WriteFloat64(t.lineHeight)
 }
 
 func (t *Text) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
-	if t.canHaveCursor() {
-		adder.AddWidget(&t.cursor)
-	}
+	adder.AddWidget(&t.core)
+	context.DelegateFocus(t, &t.core)
 
-	if key := t.faceCacheKey(context, false); t.lastFaceCacheKey != key {
-		t.lastFaceCacheKey = key
-		t.resetCachedTextSize()
-	}
-	if t.lastScale != context.Scale() {
-		t.lastScale = context.Scale()
-		t.resetCachedTextSize()
-	}
+	t.applyFontProperties(context)
 
-	context.SetPassthrough(&t.cursor, true)
-
-	if t.selectable || t.editable {
-		t.cursor.text = t
-	}
-
-	if t.onFocusChanged == nil {
-		t.onFocusChanged = func(context *guigui.Context, focused bool) {
-			if !t.editable {
-				return
-			}
-			if focused {
-				t.field.Focus()
-				t.cursor.resetCounter()
-				start, end := t.field.Selection()
-				if start < 0 || end < 0 {
-					t.doSelectAll()
-				}
-			} else {
-				t.commit()
-			}
-		}
-	}
-	guigui.OnFocusChanged(t, t.onFocusChanged)
+	t.core.SetTextColor(t.resolveTextColor(context))
+	t.core.SetSelectionColor(draw.TextSelectionColor(context.ColorMode()))
+	t.core.SetCompositionColors(
+		draw.TextInactiveCompositionColor(context.ColorMode()),
+		draw.TextActiveCompositionColor(context.ColorMode()),
+	)
+	t.core.SetCaretColor(draw.TextCaretColor(context.ColorMode()))
 
 	return nil
 }
 
-func (t *Text) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds, layouter *guigui.ChildLayouter) {
-	if t.canHaveCursor() {
-		layouter.LayoutWidget(&t.cursor, t.cursorBounds(context, widgetBounds))
+// applyFontProperties resolves the font properties the value's size depends on
+// and pushes them into the core, so that measuring is independent of whether
+// [Text.Build] has run.
+func (t *Text) applyFontProperties(context *guigui.Context) {
+	family, _ := t.baseStyle.Family()
+	t.core.SetFontFamily(family)
+
+	fontSize := FontSize(context)
+	if t.fontSize > 0 {
+		fontSize = t.fontSize
 	}
+	t.core.SetFontSize(fontSize)
+
+	lineHeight := float64(LineHeight(context))
+	if t.lineHeight > 0 {
+		lineHeight = t.lineHeight
+	}
+	t.core.SetLineHeight(lineHeight)
+
+	var lang language.Tag
+	if len(t.locales) > 0 {
+		lang = t.locales[0]
+	} else {
+		lang = context.FirstLocale()
+	}
+	t.core.SetLang(lang)
+}
+
+// scaledLineHeight returns the line height in pixels, with the text scale
+// applied.
+func (t *Text) scaledLineHeight(context *guigui.Context) float64 {
+	t.applyFontProperties(context)
+	return t.core.LineHeight()
+}
+
+// resolveTextColor returns the concrete color the value is drawn in: the
+// color of the base style, or the theme color for the enabled state, with the
+// opacity applied.
+func (t *Text) resolveTextColor(context *guigui.Context) color.Color {
+	clr, _ := t.baseStyle.Color()
+	if clr == nil {
+		clr = draw.TextColor(context.ColorMode(), context.IsEnabled(t))
+	}
+	if t.transparent > 0 {
+		clr = draw.ScaleAlpha(clr, 1-t.transparent)
+	}
+	return clr
+}
+
+func (t *Text) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds, layouter *guigui.ChildLayouter) {
+	layouter.LayoutWidget(&t.core, widgetBounds.Bounds())
+}
+
+func (t *Text) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
+	// The placeholder is drawn beneath the core, which renders nothing while
+	// the value is visually empty.
+	if t.placeholder == "" || !t.core.IsEditable() || !t.core.IsVisuallyEmpty() {
+		return
+	}
+	clr := draw.TextColor(context.ColorMode(), false)
+	if t.transparent > 0 {
+		clr = draw.ScaleAlpha(clr, 1-t.transparent)
+	}
+	t.core.DrawPlainString(context, widgetBounds, dst, t.placeholder, clr)
+}
+
+func (t *Text) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {
+	t.applyFontProperties(context)
+	return t.core.Measure(context, constraints)
+}
+
+func (t *Text) boldTextSize(context *guigui.Context, constraints guigui.Constraints) image.Point {
+	t.applyFontProperties(context)
+	return t.core.MeasureBold(context, constraints)
+}
+
+// isFocused reports whether the text holds the focus, which lands on its core
+// widget via focus delegation.
+func (t *Text) isFocused(context *guigui.Context) bool {
+	return context.IsFocused(&t.core)
 }
 
 func (t *Text) SetSelectable(selectable bool) {
-	if t.selectable == selectable {
-		return
-	}
-	t.selectable = selectable
-	t.selectionDragStartPlus1 = 0
-	t.selectionDragEndPlus1 = 0
-	t.selectionShiftIndexPlus1 = 0
-	if !t.selectable {
-		t.setSelection(0, 0, -1, false)
-	}
+	t.core.SetSelectable(selectable)
 }
 
-func (t *Text) isEqualToStringValue(text string) bool {
-	t.valueEqualChecker.Reset(text)
-	_ = t.field.WriteText(&t.valueEqualChecker)
-	return t.valueEqualChecker.Result()
+// LineCount returns the number of logical lines in the value. A logical
+// line is a span between hard line breaks; soft-wrapped visual lines are
+// not counted. The empty value has one logical line; a trailing line break
+// creates an extra empty line at the end, so "abc\n" has 2 lines.
+func (t *Text) LineCount() int {
+	return t.core.LineCount()
 }
 
-func (t *Text) stringValue() string {
-	t.valueBuilder.Reset()
-	_ = t.field.WriteText(&t.valueBuilder)
-	return t.valueBuilder.String()
+// LineStartInBytes returns the byte offset where the lineIndex-th logical
+// line begins within the value. lineIndex must be in [0, [Text.LineCount]).
+func (t *Text) LineStartInBytes(lineIndex int) int {
+	return t.core.LineStartInBytes(lineIndex)
 }
 
-func (t *Text) stringValueWithRange(start, end int) string {
-	t.valueBuilder.ResetWithRange(start, end)
-	_ = t.field.WriteText(&t.valueBuilder)
-	return t.valueBuilder.String()
+// LineIndexFromTextIndexInBytes returns the index of the logical line
+// containing textIndexInBytes. textIndexInBytes is clamped: negative values
+// map to line 0, values past the end map to the last line.
+//
+// See [Text.LineCount] for what counts as a logical line.
+func (t *Text) LineIndexFromTextIndexInBytes(textIndexInBytes int) int {
+	return t.core.LineIndexFromTextIndexInBytes(textIndexInBytes)
 }
 
-func (t *Text) bytesValueWithRange(start, end int) []byte {
-	t.valueBuilder.ResetWithRange(start, end)
-	_ = t.field.WriteText(&t.valueBuilder)
-	return t.valueBuilder.Bytes()
+// CaretPositionAtTextIndexInBytes returns the on-screen top and bottom
+// endpoints of a caret drawn at byte offset textIndexInBytes in the text
+// value. ok is false when textIndexInBytes is out of range, or when the
+// caret's logical line is outside the current viewport.
+//
+// CaretPositionAtTextIndexInBytes is available after the layout phase.
+func (t *Text) CaretPositionAtTextIndexInBytes(context *guigui.Context, textIndexInBytes int) (top, bottom image.Point, ok bool) {
+	return t.core.CaretPositionAtTextIndexInBytes(context, textIndexInBytes)
 }
 
-func (t *Text) stringValueForRendering() string {
-	t.valueBuilder.Reset()
-	_ = t.field.WriteTextForRendering(&t.valueBuilder)
-	return t.valueBuilder.String()
-}
-
+// Value returns the current value as a string.
+// For large values, prefer [Text.WriteValueTo] to avoid allocating a copy.
 func (t *Text) Value() string {
-	if t.nextTextSet {
-		return t.nextText
-	}
-	return t.stringValue()
+	return t.core.Value()
 }
 
 // HasValue reports whether the text has a non-empty value.
 // This is more efficient than checking Value() != "" as it avoids
 // allocating a string.
 func (t *Text) HasValue() bool {
-	if t.nextTextSet {
-		return t.nextText != ""
-	}
-	return t.hasValueInField()
-}
-
-func (t *Text) hasValueInField() bool {
-	return t.field.HasText()
+	return t.core.HasValue()
 }
 
 func (t *Text) SetValue(text string) {
-	if t.nextTextSet && t.nextText == text {
-		return
-	}
-	if !t.nextTextSet && t.isEqualToStringValue(text) {
-		return
-	}
-	if !t.editable {
-		t.setText(text, false)
-		return
-	}
-
-	// Do not call t.setText here. Update the actual value later.
-	// For example, when a user is editing, the text should not be changed.
-	// Another case is that SetMultiline might be called later.
-	t.nextText = text
-	t.nextTextSet = true
-	t.resetCachedTextSize()
+	t.core.SetValue(text)
 }
 
 func (t *Text) ForceSetValue(text string) {
-	t.setText(text, false)
+	t.core.ForceSetValue(text)
+}
+
+// WriteValueTo writes the current value to w and returns the number of bytes
+// written. It is the streaming counterpart of [Text.Value] and avoids
+// materializing the full value as a string.
+func (t *Text) WriteValueTo(w io.Writer) (int64, error) {
+	return t.core.WriteValueTo(w)
+}
+
+// WriteValueRangeTo writes the bytes of the current value in
+// [startInBytes, endInBytes) to w. startInBytes and endInBytes are clamped
+// to [0, len(value)]. If the clamped start is not less than the clamped end,
+// nothing is written.
+func (t *Text) WriteValueRangeTo(w io.Writer, startInBytes, endInBytes int) (int64, error) {
+	return t.core.WriteValueRangeTo(w, startInBytes, endInBytes)
+}
+
+// ReadValueFrom resets the value to the bytes read from r until EOF and
+// returns the number of bytes read. It is the streaming counterpart of
+// [Text.ForceSetValue]: the change is applied immediately, the undo history
+// is cleared, and the selection is reset to (0, 0).
+//
+// If r returns a non-EOF error, the value is reset to empty and the error
+// is returned.
+func (t *Text) ReadValueFrom(r io.Reader) (int64, error) {
+	return t.core.ReadValueFrom(r)
 }
 
 func (t *Text) ReplaceValueAtSelection(text string) {
-	if text == "" {
-		return
-	}
-	t.replaceTextAtSelection(text)
-	t.resetCachedTextSize()
+	t.core.ReplaceValueAtSelection(text)
 }
 
 func (t *Text) CommitWithCurrentInputValue() {
-	t.nextText = ""
-	t.nextTextSet = false
-	// Fire the event even if the text is not changed.
-	guigui.DispatchEvent(t, textEventValueChanged, t.stringValue(), true)
+	t.core.CommitWithCurrentInputValue()
 }
 
-func (t *Text) selectAll() {
-	if t.nextTextSet {
-		t.nextSelectAll = true
-		return
-	}
-	t.doSelectAll()
+func (t *Text) Selection() (start, end int) {
+	return t.core.Selection()
 }
 
-func (t *Text) doSelectAll() {
-	t.setSelection(0, t.field.TextLengthInBytes(), -1, false)
-}
-
-func (t *Text) setSelection(start, end int, shiftIndex int, adjustScroll bool) bool {
-	t.selectionShiftIndexPlus1 = shiftIndex + 1
-	if start > end {
-		start, end = end, start
-	}
-
-	if s, e := t.field.Selection(); s == start && e == end {
-		return false
-	}
-	t.field.SetSelection(start, end)
-
-	if !adjustScroll {
-		t.prevStart = start
-		t.prevEnd = end
-	}
-
-	return true
-}
-
-func (t *Text) replaceTextAtSelection(text string) {
-	start, end := t.field.Selection()
-	t.replaceTextAt(text, start, end)
-}
-
-func (t *Text) replaceTextAt(text string, start, end int) {
-	if !t.multiline {
-		text, start, end = replaceNewLinesWithSpace(text, start, end)
-	}
-
-	t.selectionShiftIndexPlus1 = 0
-	if start > end {
-		start, end = end, start
-	}
-	if s, e := t.field.Selection(); text == t.stringValueWithRange(start, end) && s == start && e == end {
-		return
-	}
-	t.field.ReplaceText(text, start, end)
-
-	t.resetCachedTextSize()
-	guigui.DispatchEvent(t, textEventValueChanged, t.stringValue(), false)
-
-	t.nextText = ""
-	t.nextTextSet = false
-}
-
-func (t *Text) setText(text string, selectAll bool) bool {
-	if !t.multiline {
-		text, _, _ = replaceNewLinesWithSpace(text, 0, 0)
-	}
-
-	t.selectionShiftIndexPlus1 = 0
-
-	textChanged := !t.isEqualToStringValue(text)
-	if s, e := t.field.Selection(); !textChanged && (!selectAll || s == 0 && e == len(text)) {
-		return false
-	}
-
-	var start, end int
-	if selectAll {
-		end = len(text)
-	}
-	// When selectAll is false, the current selection range might be no longer valid.
-	// Reset the selection to (0, 0).
-
-	if textChanged {
-		if t.textInited || t.hasValueInField() {
-			t.field.SetTextAndSelection(text, start, end)
-		} else {
-			// Reset the text so that the undo history's first item is the initial text.
-			t.field.ResetText(text)
-			t.field.SetSelection(start, end)
-		}
-		t.resetCachedTextSize()
-		guigui.DispatchEvent(t, textEventValueChanged, t.stringValue(), false)
-	} else {
-		t.field.SetSelection(0, len(text))
-	}
-
-	// Do not adjust scroll.
-	t.prevStart = start
-	t.prevEnd = end
-	t.nextText = ""
-	t.nextTextSet = false
-	t.textInited = true
-
-	return true
+// SetSelection sets the selection to [start, end) in bytes. Offsets inside a
+// UTF-8 sequence are snapped to rune boundaries: an empty selection moves to
+// the start of the rune containing it, and a non-empty one expands to cover
+// whole runes.
+func (t *Text) SetSelection(start, end int) {
+	t.core.SetSelection(start, end)
 }
 
 func (t *Text) SetLocales(locales []language.Tag) {
@@ -516,1203 +407,341 @@ func (t *Text) SetLocales(locales []language.Tag) {
 	t.cachedLocalesString = sb.String()
 }
 
-func (t *Text) SetBold(bold bool) {
-	t.bold = bold
+// SetFontSize sets the font size at scale 1. A non-positive size selects the
+// default font size ([FontSize]). Unlike the default, the specified size is
+// not multiplied by [guigui.Context.Scale], so it can express a size
+// independent of the app scale; multiply it explicitly when it should follow
+// the app scale.
+func (t *Text) SetFontSize(size float64) {
+	t.fontSize = size
 }
 
-func (t *Text) SetTabular(tabular bool) {
-	t.tabular = tabular
+// SetLineHeight sets the line height at scale 1. A non-positive height
+// selects the default line height ([LineHeight]). Unlike the default, the
+// specified height is not multiplied by [guigui.Context.Scale], so it can
+// express a height independent of the app scale; multiply it explicitly when
+// it should follow the app scale.
+func (t *Text) SetLineHeight(lineHeight float64) {
+	t.lineHeight = lineHeight
+}
+
+// SetLineHeightMode sets how a visual line's height responds to the font
+// sizes on it. The default is [LineHeightModeFixed].
+func (t *Text) SetLineHeightMode(lineHeightMode LineHeightMode) {
+	t.core.SetLineHeightMode(textutil.LineHeightMode(lineHeightMode))
 }
 
 func (t *Text) SetTabWidth(tabWidth float64) {
-	if t.tabWidth == tabWidth {
-		return
-	}
-	t.tabWidth = tabWidth
-	t.resetCachedTextSize()
-}
-
-func (t *Text) actualTabWidth(context *guigui.Context) float64 {
-	if t.tabWidth > 0 {
-		return t.tabWidth
-	}
-	if t.cachedDefaultTabWidth > 0 {
-		return t.cachedDefaultTabWidth
-	}
-	face := t.face(context, false)
-	t.cachedDefaultTabWidth = text.Advance("        ", face)
-	return t.cachedDefaultTabWidth
-}
-
-func (t *Text) scale() float64 {
-	return t.scaleMinus1 + 1
+	t.core.SetTabWidth(tabWidth)
 }
 
 func (t *Text) SetScale(scale float64) {
-	t.scaleMinus1 = scale - 1
+	t.core.SetScale(scale)
 }
 
 func (t *Text) HorizontalAlign() HorizontalAlign {
-	return t.hAlign
+	return HorizontalAlign(t.core.HorizontalAlign())
 }
 
 func (t *Text) SetHorizontalAlign(align HorizontalAlign) {
-	t.hAlign = align
+	t.core.SetHorizontalAlign(textutil.HorizontalAlign(align))
 }
 
 func (t *Text) VerticalAlign() VerticalAlign {
-	return t.vAlign
+	return VerticalAlign(t.core.VerticalAlign())
 }
 
 func (t *Text) SetVerticalAlign(align VerticalAlign) {
-	t.vAlign = align
-}
-
-func (t *Text) SetColor(color color.Color) {
-	t.color = color
-}
-
-func (t *Text) SetSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	t.semanticColor = semanticColor
+	t.core.SetVerticalAlign(textutil.VerticalAlign(align))
 }
 
 func (t *Text) SetOpacity(opacity float64) {
 	t.transparent = 1 - opacity
 }
 
+// ReadBaseStyle replaces style with the base style: the style properties
+// applied to the whole value, underneath the ranged style overrides. A
+// property is unset when the theme default applies.
+func (t *Text) ReadBaseStyle(style *TextStyle) {
+	style.s = t.baseStyle
+}
+
+// SetBaseStyle replaces the base style with style. Unset properties restore
+// the theme defaults. The base style holds the font family, the italic face
+// selection, OpenType variations and features (including the weight), and
+// the text color; the scale and the language are ignored, as they come from
+// [Text.SetScale] and [Text.SetLocales].
+func (t *Text) SetBaseStyle(style *TextStyle) {
+	t.baseStyle = style.s.WithoutScale().WithoutLang()
+	t.core.SetBaseStyle(t.baseStyle)
+}
+
+// ReadOverrideStyles replaces styles with a copy of the ranged style
+// overrides, reflecting the adjustments made for edits since the overrides
+// were set.
+func (t *Text) ReadOverrideStyles(styles *TextStyles) {
+	t.core.ReadOverrideStyleRuns(&styles.runs)
+}
+
+// SetOverrideStyles replaces the ranged style overrides with styles.
+// recorded sets whether the replacement is recorded in the undo history; a
+// recorded replacement leaving the overrides unchanged records nothing.
+// Pass false when restoring the overrides from a model, such as on every
+// build.
+func (t *Text) SetOverrideStyles(styles *TextStyles, recorded bool) {
+	t.core.CopyOverrideStyleRunsFrom(&styles.runs, recorded)
+}
+
+// ReadOverrideStylesInRange replaces styles with a copy of the ranged style
+// overrides in [startInBytes, endInBytes), rebased so that startInBytes maps
+// to 0.
+func (t *Text) ReadOverrideStylesInRange(styles *TextStyles, startInBytes, endInBytes int) {
+	t.core.ReadOverrideStyleRunsInRange(&styles.runs, startInBytes, endInBytes)
+}
+
+// SetOverrideStylesInRange replaces the ranged style overrides in
+// [startInBytes, endInBytes) with styles' overrides in
+// [0, endInBytes-startInBytes), shifted so that 0 maps to startInBytes.
+// styles' overrides outside [0, endInBytes-startInBytes) are ignored.
+// recorded sets whether the replacement is recorded in the undo history; a
+// recorded replacement leaving the overrides unchanged records nothing.
+func (t *Text) SetOverrideStylesInRange(styles *TextStyles, startInBytes, endInBytes int, recorded bool) {
+	t.core.ReplaceOverrideStyleRunsInRange(&styles.runs, startInBytes, endInBytes, recorded)
+}
+
+// ReadEffectiveStyles replaces styles with the effective styles of the whole
+// value. The effective style of a byte is the base style and the rendering
+// defaults with the byte's ranged overrides merged on top, so every property
+// is set.
+func (t *Text) ReadEffectiveStyles(styles *TextStyles) {
+	t.core.ReadEffectiveStyleRuns(&styles.runs)
+}
+
+// ReadEffectiveStylesInRange replaces styles with the effective styles of
+// [startInBytes, endInBytes), rebased so that startInBytes maps to 0. The
+// effective style of a byte is the base style and the rendering defaults
+// with the byte's ranged overrides merged on top, so every property is set.
+func (t *Text) ReadEffectiveStylesInRange(styles *TextStyles, startInBytes, endInBytes int) {
+	t.core.ReadEffectiveStyleRunsInRange(&styles.runs, startInBytes, endInBytes)
+}
+
+// ReadEffectiveStyleAt replaces style with the effective style that text
+// typed at textIndexInBytes adopts: the base style and the rendering
+// defaults with the overrides adopted from the byte right before the index
+// merged on top, so every property is set.
+func (t *Text) ReadEffectiveStyleAt(style *TextStyle, textIndexInBytes int) {
+	style.s = t.core.EffectiveStyleAt(textIndexInBytes)
+}
+
+// SetInsertionStyle replaces the insertion style with style. Its set
+// properties are applied as ranged style overrides over the next text
+// inserted at the caret, on top of the adopted overrides, and the style is
+// then reset. The widget also resets it without applying on other
+// interactions, such as a selection change, a deletion, or an undo; neither
+// setting nor resetting is recorded in the undo history. SetInsertionStyle
+// is typically called on every build with application-owned state, updated
+// in the [Text.OnInsertionStyleReset] handler so the next build sets the
+// cleared style.
+func (t *Text) SetInsertionStyle(style *TextStyle) {
+	t.core.SetInsertionStyle(style.s)
+}
+
+// OnInsertionStyleReset sets an event handler invoked when the widget resets
+// the insertion style: after applying it to inserted text, or when
+// discarding it without applying, such as on a selection change. The handler
+// is not invoked for [Text.SetInsertionStyle].
+func (t *Text) OnInsertionStyleReset(f func(context *guigui.Context)) {
+	t.core.OnInsertionStyleReset(f)
+}
+
+// AppendBoundsOfTextRange appends the bounding rectangles covering the text
+// range [startInBytes, endInBytes) to dst and returns the extended slice,
+// one rectangle per crossed visual line, in order. bounds is the widget's
+// bounds; the rectangles are in the same coordinate space. A masked value
+// appends nothing. Endpoints outside the text are clamped.
+func (t *Text) AppendBoundsOfTextRange(dst []image.Rectangle, context *guigui.Context, bounds image.Rectangle, startInBytes, endInBytes int) []image.Rectangle {
+	return t.core.AppendBoundsOfTextRange(dst, context, bounds, startInBytes, endInBytes)
+}
+
+// TextRange is a byte range of a text value.
+type TextRange struct {
+	// StartInBytes is the inclusive start of the range in bytes.
+	StartInBytes int
+
+	// EndInBytes is the exclusive end of the range in bytes.
+	EndInBytes int
+}
+
+// SetHotspotRanges sets the hotspot ranges: over their rectangles the cursor
+// turns into a pointer, and mouse presses and releases fire the hotspot down
+// and up events. The ranges follow the text through edits like the ranged
+// styles. While the value is editable, the hotspots are inert.
+func (t *Text) SetHotspotRanges(ranges []TextRange) {
+	t.hotspotRangesBuf = slices.Delete(t.hotspotRangesBuf, 0, len(t.hotspotRangesBuf))
+	for _, r := range ranges {
+		t.hotspotRangesBuf = append(t.hotspotRangesBuf, textwidget.TextRange{
+			StartInBytes: r.StartInBytes,
+			EndInBytes:   r.EndInBytes,
+		})
+	}
+	t.core.SetHotspotRanges(t.hotspotRangesBuf)
+}
+
+// AppendHotspotRanges appends the current hotspot ranges to dst and returns
+// the extended slice, reflecting the adjustments made for edits since
+// [Text.SetHotspotRanges].
+func (t *Text) AppendHotspotRanges(dst []TextRange) []TextRange {
+	t.hotspotRangesBuf = t.core.AppendHotspotRanges(t.hotspotRangesBuf[:0])
+	defer func() {
+		t.hotspotRangesBuf = slices.Delete(t.hotspotRangesBuf, 0, len(t.hotspotRangesBuf))
+	}()
+	for _, r := range t.hotspotRangesBuf {
+		dst = append(dst, TextRange{
+			StartInBytes: r.StartInBytes,
+			EndInBytes:   r.EndInBytes,
+		})
+	}
+	return dst
+}
+
+// OnHotspotDown sets the event handler that is called when the left mouse
+// button is pressed on a hotspot range. The handler is given the pressed
+// range.
+func (t *Text) OnHotspotDown(f func(context *guigui.Context, textRange TextRange)) {
+	t.core.OnHotspotDown(func(context *guigui.Context, textRange textwidget.TextRange) {
+		f(context, TextRange{
+			StartInBytes: textRange.StartInBytes,
+			EndInBytes:   textRange.EndInBytes,
+		})
+	})
+}
+
+// OnHotspotUp sets the event handler that is called when the left mouse
+// button is released on the hotspot range it was pressed on. For selectable
+// text, the click is canceled when the cursor moved or a selection was made
+// between the press and the release: a drag selects, it does not click. The
+// handler is given the released range.
+func (t *Text) OnHotspotUp(f func(context *guigui.Context, textRange TextRange)) {
+	t.core.OnHotspotUp(func(context *guigui.Context, textRange textwidget.TextRange) {
+		f(context, TextRange{
+			StartInBytes: textRange.StartInBytes,
+			EndInBytes:   textRange.EndInBytes,
+		})
+	})
+}
+
 func (t *Text) IsEditable() bool {
-	return t.editable
+	return t.core.IsEditable()
 }
 
 func (t *Text) SetEditable(editable bool) {
-	if t.editable == editable {
-		return
-	}
-
-	if editable {
-		t.selectionDragStartPlus1 = 0
-		t.selectionDragEndPlus1 = 0
-		t.selectionShiftIndexPlus1 = 0
-	}
-	t.editable = editable
+	t.core.SetEditable(editable)
 }
 
+// SetRichTextEditable sets whether pasting applies the ranged styles copied
+// along with the text. The default is false: pasting inserts plain text and
+// the inserted text adopts the style of the surrounding text.
+func (t *Text) SetRichTextEditable(richTextEditable bool) {
+	t.core.SetRichTextEditable(richTextEditable)
+}
+
+// IsMultiline reports whether the value may span multiple lines. It is always
+// false while masking, which is single-line.
 func (t *Text) IsMultiline() bool {
-	return t.multiline
+	return t.core.IsMultiline()
 }
 
 func (t *Text) SetMultiline(multiline bool) {
-	t.multiline = multiline
+	t.core.SetMultiline(multiline)
 }
 
-func (t *Text) SetAutoWrap(autoWrap bool) {
-	t.autoWrap = autoWrap
+// WrapMode reports how visual lines wrap when text exceeds the available
+// width. The default is [WrapModeNone].
+func (t *Text) WrapMode() WrapMode {
+	return WrapMode(t.core.WrapMode())
 }
 
-// SetCursorBlinking sets whether the cursor blinks.
+// SetWrapMode selects how visual lines wrap when text exceeds the available
+// width. See [WrapMode] for the available modes.
+func (t *Text) SetWrapMode(wrapMode WrapMode) {
+	t.core.SetWrapMode(textutil.WrapMode(wrapMode))
+}
+
+// SetCaretBlinking sets whether the caret blinks.
 // The default value is true.
-func (t *Text) SetCursorBlinking(cursorBlinking bool) {
-	cursorStatic := !cursorBlinking
-	if t.cursorStatic == cursorStatic {
-		return
-	}
+func (t *Text) SetCaretBlinking(caretBlinking bool) {
+	t.core.SetCaretBlinking(caretBlinking)
+}
 
-	t.cursorStatic = cursorStatic
-	guigui.RequestRedraw(t)
+// SetSelectionVisibleWhenUnfocused sets whether the selection range stays
+// drawn while the widget is not focused. By default the selection is hidden
+// when the widget loses focus. Enable this when a separate UI (e.g. a Find
+// dialog) holds focus but the user still needs to see what was matched.
+func (t *Text) SetSelectionVisibleWhenUnfocused(visible bool) {
+	t.core.SetSelectionVisibleWhenUnfocused(visible)
 }
 
 func (t *Text) SetEllipsisString(str string) {
-	if t.ellipsisString == str {
-		return
-	}
-
-	t.ellipsisString = str
-	t.resetCachedTextSize()
+	t.core.SetEllipsisString(str)
 }
 
-func (t *Text) setKeepTailingSpace(keep bool) {
-	t.keepTailingSpace = keep
+// SetPlaceholder sets the placeholder text shown in a subdued color while the
+// value is empty and the text is editable. The empty string disables the
+// placeholder.
+func (t *Text) SetPlaceholder(placeholder string) {
+	t.placeholder = placeholder
 }
 
-func (t *Text) textContentBounds(context *guigui.Context, bounds image.Rectangle) image.Rectangle {
-	b := bounds
-	ts := t.Measure(context, guigui.FixedWidthConstraints(b.Dx()))
-
-	switch t.vAlign {
-	case VerticalAlignTop:
-		b.Max.Y = b.Min.Y + ts.Y
-	case VerticalAlignMiddle:
-		h := b.Dy()
-		b.Min.Y += (h - ts.Y) / 2
-		b.Max.Y = b.Min.Y + ts.Y
-	case VerticalAlignBottom:
-		b.Min.Y = b.Max.Y - ts.Y
-	}
-
-	return b
-}
-
-func (t *Text) faceCacheKey(context *guigui.Context, forceBold bool) faceCacheKey {
-	size := FontSize(context) * (t.scaleMinus1 + 1)
-	weight := text.WeightMedium
-	if t.bold || forceBold {
-		weight = text.WeightBold
-	}
-
-	liga := !t.selectable && !t.editable
-	tnum := t.tabular
-
-	var lang language.Tag
-	if len(t.locales) > 0 {
-		lang = t.locales[0]
-	} else {
-		lang = context.FirstLocale()
-	}
-	return faceCacheKey{
-		size:   size,
-		weight: weight,
-		liga:   liga,
-		tnum:   tnum,
-		lang:   lang,
-	}
-}
-
-// face must be called after [Text.Build], as it relies on lastFaceCacheKey being set.
-func (t *Text) face(context *guigui.Context, forceBold bool) text.Face {
-	key := t.lastFaceCacheKey
-	if forceBold {
-		key.weight = text.WeightBold
-	}
-	return fontFace(context, key)
-}
-
-func (t *Text) lineHeight(context *guigui.Context) float64 {
-	return float64(LineHeight(context)) * (t.scaleMinus1 + 1)
-}
-
-func (t *Text) HandlePointingInput(context *guigui.Context, widgetBounds *guigui.WidgetBounds) guigui.HandleInputResult {
-	if !t.selectable && !t.editable {
-		return guigui.HandleInputResult{}
-	}
-
-	cursorPosition := image.Pt(ebiten.CursorPosition())
-	if t.dragging {
-		if ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft) {
-			idx := t.textIndexFromPosition(context, widgetBounds.Bounds(), cursorPosition, false)
-			start, end := idx, idx
-			if t.selectionDragStartPlus1-1 >= 0 {
-				start = min(start, t.selectionDragStartPlus1-1)
-			}
-			if t.selectionDragEndPlus1-1 >= 0 {
-				end = max(idx, t.selectionDragEndPlus1-1)
-			}
-			if t.setSelection(start, end, -1, true) {
-				return guigui.HandleInputByWidget(t)
-			} else {
-				return guigui.AbortHandlingInputByWidget(t)
-			}
-		}
-		if inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
-			t.dragging = false
-			t.selectionDragStartPlus1 = 0
-			t.selectionDragEndPlus1 = 0
-			return guigui.HandleInputByWidget(t)
-		}
-		return guigui.AbortHandlingInputByWidget(t)
-	}
-
-	left := inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft)
-	right := inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight)
-	if left || right {
-		if widgetBounds.IsHitAtCursor() {
-			t.handleClick(context, widgetBounds.Bounds(), cursorPosition, left)
-			if left {
-				return guigui.HandleInputByWidget(t)
-			}
-			return guigui.HandleInputResult{}
-		}
-		context.SetFocused(t, false)
-	}
-
-	if !context.IsFocused(t) {
-		if t.field.IsFocused() {
-			t.field.Blur()
-		}
-		return guigui.HandleInputResult{}
-	}
-	t.field.Focus()
-
-	if !t.editable && !t.selectable {
-		return guigui.HandleInputResult{}
-	}
-
-	return guigui.HandleInputResult{}
-}
-
-func (t *Text) handleClick(context *guigui.Context, textBounds image.Rectangle, cursorPosition image.Point, leftClick bool) {
-	idx := t.textIndexFromPosition(context, textBounds, cursorPosition, false)
-
-	if leftClick {
-		if ebiten.Tick()-t.lastClickTick < int64(doubleClickLimitInTicks()) && t.lastClickTextIndex == idx {
-			t.clickCount++
-		} else {
-			t.clickCount = 1
-		}
-	} else {
-		t.clickCount = 1
-	}
-
-	switch t.clickCount {
-	case 1:
-		if leftClick {
-			t.dragging = true
-			t.selectionDragStartPlus1 = idx + 1
-			t.selectionDragEndPlus1 = idx + 1
-		} else {
-			t.dragging = false
-			t.selectionDragStartPlus1 = 0
-			t.selectionDragEndPlus1 = 0
-		}
-		if leftClick || !context.IsFocusedOrHasFocusedChild(t) {
-			if start, end := t.field.Selection(); start != idx || end != idx {
-				t.setSelection(idx, idx, -1, false)
-			}
-		}
-	case 2:
-		t.dragging = true
-		start, end := textutil.FindWordBoundaries(t.stringValue(), idx)
-		t.selectionDragStartPlus1 = start + 1
-		t.selectionDragEndPlus1 = end + 1
-		t.setSelection(start, end, -1, false)
-	case 3:
-		t.doSelectAll()
-	}
-
-	context.SetFocused(t, true)
-
-	t.lastClickTick = ebiten.Tick()
-	t.lastClickTextIndex = idx
-}
-
-func (t *Text) textToDraw(context *guigui.Context, showComposition bool) string {
-	if showComposition {
-		return t.stringValueForRendering()
-	}
-	return t.stringValue()
-}
-
-func (t *Text) selectionToDraw(context *guigui.Context) (start, end int, ok bool) {
-	s, e := t.field.Selection()
-	if !t.editable {
-		return s, e, true
-	}
-	if !context.IsFocused(t) {
-		return s, e, true
-	}
-	cs, ce, ok := t.field.CompositionSelection()
-	if !ok {
-		return s, e, true
-	}
-	// When cs == ce, the composition already started but any conversion is not done yet.
-	// In this case, put the cursor at the end of the composition.
-	// TODO: This behavior might be macOS specific. Investigate this.
-	if cs == ce {
-		return s + ce, s + ce, true
-	}
-	return 0, 0, false
-}
-
-func (t *Text) compositionSelectionToDraw(context *guigui.Context) (uStart, cStart, cEnd, uEnd int, ok bool) {
-	if !t.editable {
-		return 0, 0, 0, 0, false
-	}
-	if !context.IsFocused(t) {
-		return 0, 0, 0, 0, false
-	}
-	s, _ := t.field.Selection()
-	cs, ce, ok := t.field.CompositionSelection()
-	if !ok {
-		return 0, 0, 0, 0, false
-	}
-	// When cs == ce, the composition already started but any conversion is not done yet.
-	// In this case, assume the entire region is the composition.
-	// TODO: This behavior might be macOS specific. Investigate this.
-	l := t.field.UncommittedTextLengthInBytes()
-	if cs == ce {
-		return s, s, s + l, s + l, true
-	}
-	return s, s + cs, s + ce, s + l, true
-}
-
-func (t *Text) HandleButtonInput(context *guigui.Context, widgetBounds *guigui.WidgetBounds) guigui.HandleInputResult {
-	r := t.handleButtonInput(context, widgetBounds)
-	// Adjust the scroll offset right after handling the input so that
-	// the scroll delta is applied during the next Build & Layout pass
-	// within the same tick, avoiding a one-tick wobble.
-	if r.IsHandled() && (t.selectable || t.editable) {
-		if dx, dy := t.adjustScrollOffset(context, widgetBounds); dx != 0 || dy != 0 {
-			guigui.DispatchEvent(t, textEventScrollDelta, dx, dy)
-		}
-	}
-	return r
-}
-
-func (t *Text) handleButtonInput(context *guigui.Context, widgetBounds *guigui.WidgetBounds) guigui.HandleInputResult {
-	if t.onHandleButtonInput != nil {
-		if r := t.onHandleButtonInput(context, widgetBounds); r.IsHandled() {
-			return r
-		}
-	}
-
-	if !t.selectable && !t.editable {
-		return guigui.HandleInputResult{}
-	}
-
-	if t.editable {
-		start, _ := t.field.Selection()
-		var processed bool
-		if pos, ok := t.textPosition(context, widgetBounds.Bounds(), start, false); ok {
-			t.field.SetBounds(image.Rect(int(pos.X), int(pos.Top), int(pos.X+1), int(pos.Bottom)))
-			processed = t.field.Handled()
-		}
-		if processed {
-			// Reset the cache size before adjust the scroll offset in order to get the correct text size.
-			t.resetCachedTextSize()
-			guigui.DispatchEvent(t, textEventValueChanged, t.stringValue(), false)
-			return guigui.HandleInputByWidget(t)
-		}
-
-		// Do not accept key inputs when compositing.
-		if _, _, ok := t.field.CompositionSelection(); ok {
-			return guigui.HandleInputByWidget(t)
-		}
-
-		// For Windows key binds, see:
-		// https://support.microsoft.com/en-us/windows/keyboard-shortcuts-in-windows-dcc61a57-8ff0-cffe-9796-cb9706c75eec#textediting
-
-		switch {
-		case inpututil.IsKeyJustPressed(ebiten.KeyEnter):
-			if t.multiline {
-				t.replaceTextAtSelection("\n")
-			} else {
-				t.commit()
-			}
-			return guigui.HandleInputByWidget(t)
-		case isKeyRepeating(ebiten.KeyBackspace) ||
-			isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyH):
-			start, end := t.field.Selection()
-			if start != end {
-				t.replaceTextAtSelection("")
-			} else if start > 0 {
-				pos := textutil.PrevPositionOnGraphemes(t.stringValue(), start)
-				t.replaceTextAt("", pos, start)
-			}
-			return guigui.HandleInputByWidget(t)
-		case !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyD) ||
-			isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyD):
-			// Delete
-			start, end := t.field.Selection()
-			if start != end {
-				t.replaceTextAtSelection("")
-			} else if isDarwin() && end < t.field.TextLengthInBytes() {
-				pos := textutil.NextPositionOnGraphemes(t.stringValue(), end)
-				t.replaceTextAt("", start, pos)
-			}
-			return guigui.HandleInputByWidget(t)
-		case isKeyRepeating(ebiten.KeyDelete):
-			// Delete one cluster
-			if _, end := t.field.Selection(); end < t.field.TextLengthInBytes() {
-				pos := textutil.NextPositionOnGraphemes(t.stringValue(), end)
-				t.replaceTextAt("", start, pos)
-			}
-			return guigui.HandleInputByWidget(t)
-		case !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyX) ||
-			isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) && isKeyRepeating(ebiten.KeyX):
-			t.Cut()
-			return guigui.HandleInputByWidget(t)
-		case !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyV) ||
-			isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) && isKeyRepeating(ebiten.KeyV):
-			t.Paste()
-			return guigui.HandleInputByWidget(t)
-		case !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyY) ||
-			isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) && ebiten.IsKeyPressed(ebiten.KeyShift) && isKeyRepeating(ebiten.KeyZ):
-			t.Redo()
-			return guigui.HandleInputByWidget(t)
-		case !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyZ) ||
-			isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) && isKeyRepeating(ebiten.KeyZ):
-			t.Undo()
-			return guigui.HandleInputByWidget(t)
-		}
-	}
-
-	switch {
-	case ebiten.IsKeyPressed(ebiten.KeyControl) && ebiten.IsKeyPressed(ebiten.KeyShift) && isKeyRepeating(ebiten.KeyLeft):
-		idx := 0
-		start, end := t.field.Selection()
-		if i, l := textutil.LastLineBreakPositionAndLen(t.stringValueWithRange(0, start)); i >= 0 {
-			idx = i + l
-		}
-		t.setSelection(idx, end, idx, true)
-		return guigui.HandleInputByWidget(t)
-	case ebiten.IsKeyPressed(ebiten.KeyControl) && ebiten.IsKeyPressed(ebiten.KeyShift) && isKeyRepeating(ebiten.KeyRight):
-		idx := t.field.TextLengthInBytes()
-		start, end := t.field.Selection()
-		if i, _ := textutil.FirstLineBreakPositionAndLen(t.stringValueWithRange(end, -1)); i >= 0 {
-			idx = end + i
-		}
-		t.setSelection(start, idx, idx, true)
-		return guigui.HandleInputByWidget(t)
-	case isKeyRepeating(ebiten.KeyLeft) ||
-		isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyB):
-		start, end := t.field.Selection()
-		if ebiten.IsKeyPressed(ebiten.KeyShift) {
-			if t.selectionShiftIndexPlus1-1 == end {
-				pos := textutil.PrevPositionOnGraphemes(t.stringValue(), end)
-				t.setSelection(start, pos, pos, true)
-			} else {
-				pos := textutil.PrevPositionOnGraphemes(t.stringValue(), start)
-				t.setSelection(pos, end, pos, true)
-			}
-		} else {
-			if start != end {
-				t.setSelection(start, start, -1, true)
-			} else if start > 0 {
-				pos := textutil.PrevPositionOnGraphemes(t.stringValue(), start)
-				t.setSelection(pos, pos, -1, true)
-			}
-		}
-		return guigui.HandleInputByWidget(t)
-	case isKeyRepeating(ebiten.KeyRight) ||
-		isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyF):
-		start, end := t.field.Selection()
-		if ebiten.IsKeyPressed(ebiten.KeyShift) {
-			if t.selectionShiftIndexPlus1-1 == start {
-				pos := textutil.NextPositionOnGraphemes(t.stringValue(), start)
-				t.setSelection(pos, end, pos, true)
-			} else {
-				pos := textutil.NextPositionOnGraphemes(t.stringValue(), end)
-				t.setSelection(start, pos, pos, true)
-			}
-		} else {
-			if start != end {
-				t.setSelection(end, end, -1, true)
-			} else if start < t.field.TextLengthInBytes() {
-				pos := textutil.NextPositionOnGraphemes(t.stringValue(), start)
-				t.setSelection(pos, pos, -1, true)
-			}
-		}
-		return guigui.HandleInputByWidget(t)
-	case isKeyRepeating(ebiten.KeyUp) ||
-		isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyP):
-		lh := t.lineHeight(context)
-		shift := ebiten.IsKeyPressed(ebiten.KeyShift)
-		var moveEnd bool
-		start, end := t.field.Selection()
-		idx := start
-		if shift && t.selectionShiftIndexPlus1-1 == end {
-			idx = end
-			moveEnd = true
-		}
-		if pos, ok := t.textPosition(context, widgetBounds.Bounds(), idx, false); ok {
-			y := (pos.Top+pos.Bottom)/2 - lh
-			idx := t.textIndexFromPosition(context, widgetBounds.Bounds(), image.Pt(int(pos.X), int(y)), false)
-			if shift {
-				if moveEnd {
-					t.setSelection(start, idx, idx, true)
-				} else {
-					t.setSelection(idx, end, idx, true)
-				}
-			} else {
-				t.setSelection(idx, idx, -1, true)
-			}
-		}
-		return guigui.HandleInputByWidget(t)
-	case isKeyRepeating(ebiten.KeyDown) ||
-		isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyN):
-		lh := t.lineHeight(context)
-		shift := ebiten.IsKeyPressed(ebiten.KeyShift)
-		var moveStart bool
-		start, end := t.field.Selection()
-		idx := end
-		if shift && t.selectionShiftIndexPlus1-1 == start {
-			idx = start
-			moveStart = true
-		}
-		if pos, ok := t.textPosition(context, widgetBounds.Bounds(), idx, false); ok {
-			y := (pos.Top+pos.Bottom)/2 + lh
-			idx := t.textIndexFromPosition(context, widgetBounds.Bounds(), image.Pt(int(pos.X), int(y)), false)
-			if shift {
-				if moveStart {
-					t.setSelection(idx, end, idx, true)
-				} else {
-					t.setSelection(start, idx, idx, true)
-				}
-			} else {
-				t.setSelection(idx, idx, -1, true)
-			}
-		}
-		return guigui.HandleInputByWidget(t)
-	case isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyA):
-		idx := 0
-		start, end := t.field.Selection()
-		if i, l := textutil.LastLineBreakPositionAndLen(t.stringValueWithRange(0, start)); i >= 0 {
-			idx = i + l
-		}
-		if ebiten.IsKeyPressed(ebiten.KeyShift) {
-			t.setSelection(idx, end, idx, true)
-		} else {
-			t.setSelection(idx, idx, -1, true)
-		}
-		return guigui.HandleInputByWidget(t)
-	case isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyE):
-		idx := t.field.TextLengthInBytes()
-		start, end := t.field.Selection()
-		if i, _ := textutil.FirstLineBreakPositionAndLen(t.stringValueWithRange(end, -1)); i >= 0 {
-			idx = end + i
-		}
-		if ebiten.IsKeyPressed(ebiten.KeyShift) {
-			t.setSelection(start, idx, idx, true)
-		} else {
-			t.setSelection(idx, idx, -1, true)
-		}
-		return guigui.HandleInputByWidget(t)
-	case !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyA) ||
-		isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) && isKeyRepeating(ebiten.KeyA):
-		t.doSelectAll()
-		return guigui.HandleInputByWidget(t)
-	case !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyC) ||
-		isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) && isKeyRepeating(ebiten.KeyC):
-		// Copy
-		t.Copy()
-		return guigui.HandleInputByWidget(t)
-	case isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyK):
-		// 'Kill' the text after the cursor or the selection.
-		start, end := t.field.Selection()
-		if start == end {
-			i, l := textutil.FirstLineBreakPositionAndLen(t.stringValueWithRange(start, -1))
-			if i < 0 {
-				end = t.field.TextLengthInBytes()
-			} else if i == 0 {
-				end = start + l
-			} else {
-				end = start + i
-			}
-		}
-		t.tmpClipboard = t.stringValueWithRange(start, end)
-		t.replaceTextAt("", start, end)
-		return guigui.HandleInputByWidget(t)
-	case isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) && isKeyRepeating(ebiten.KeyY):
-		// 'Yank' the killed text.
-		if t.tmpClipboard != "" {
-			t.replaceTextAtSelection(t.tmpClipboard)
-		}
-		return guigui.HandleInputByWidget(t)
-	}
-
-	return guigui.HandleInputResult{}
-}
-
-func (t *Text) commit() {
-	guigui.DispatchEvent(t, textEventValueChanged, t.stringValue(), true)
-	t.nextText = ""
-	t.nextTextSet = false
-}
-
-func (t *Text) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
-	// Fast path: skip Tick entirely for non-selectable, non-editable text
-	// that is already initialized and has no pending text update.
-	if !t.selectable && !t.editable && t.textInited && !t.nextTextSet {
-		return nil
-	}
-
-	// Once a text is input, it is regarded as initialized.
-	if !t.textInited && t.hasValueInField() {
-		t.textInited = true
-	}
-	if (!t.editable || !context.IsFocused(t)) && t.nextTextSet {
-		t.setText(t.nextText, t.nextSelectAll)
-		t.nextSelectAll = false
-	}
-
-	// Adjust the scroll offset for cases not covered by HandleButtonInput,
-	// such as continuous scrolling during drag selection.
-	// TODO: The cursor position might be unstable when the text horizontal align is center or right. Fix this.
-	if t.selectable || t.editable {
-		if dx, dy := t.adjustScrollOffset(context, widgetBounds); dx != 0 || dy != 0 {
-			guigui.DispatchEvent(t, textEventScrollDelta, dx, dy)
-		}
-	}
-
-	return nil
-}
-
-func (t *Text) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
-	textBounds := t.textContentBounds(context, widgetBounds.Bounds())
-	if !textBounds.Overlaps(widgetBounds.VisibleBounds()) {
-		return
-	}
-
-	var textColor color.Color
-	if t.color != nil {
-		textColor = t.color
-	} else if t.semanticColor != basicwidgetdraw.SemanticColorBase {
-		textColor = basicwidgetdraw.TextColorFromSemanticColor(context.ColorMode(), t.semanticColor)
-	} else {
-		textColor = basicwidgetdraw.TextColor(context.ColorMode(), context.IsEnabled(t))
-	}
-	if t.transparent > 0 {
-		textColor = draw.ScaleAlpha(textColor, 1-t.transparent)
-	}
-	face := t.face(context, false)
-	op := &t.drawOptions
-	op.Options.AutoWrap = t.autoWrap
-	op.Options.Face = face
-	op.Options.LineHeight = t.lineHeight(context)
-	op.Options.HorizontalAlign = textutil.HorizontalAlign(t.hAlign)
-	op.Options.VerticalAlign = textutil.VerticalAlign(t.vAlign)
-	op.Options.TabWidth = t.actualTabWidth(context)
-	op.Options.KeepTailingSpace = t.keepTailingSpace
-	if !t.editable {
-		op.Options.EllipsisString = t.ellipsisString
-	} else {
-		op.Options.EllipsisString = ""
-	}
-	op.TextColor = textColor
-	if start, end, ok := t.selectionToDraw(context); ok {
-		if context.IsFocused(t) {
-			op.DrawSelection = true
-			op.SelectionStart = start
-			op.SelectionEnd = end
-			op.SelectionColor = basicwidgetdraw.TextSelectionColor(context.ColorMode())
-		} else {
-			op.DrawSelection = false
-		}
-	}
-	if uStart, cStart, cEnd, uEnd, ok := t.compositionSelectionToDraw(context); ok {
-		op.DrawComposition = true
-		op.CompositionStart = uStart
-		op.CompositionEnd = uEnd
-		op.CompositionActiveStart = cStart
-		op.CompositionActiveEnd = cEnd
-		op.InactiveCompositionColor = basicwidgetdraw.TextInactiveCompositionColor(context.ColorMode())
-		op.ActiveCompositionColor = basicwidgetdraw.TextActiveCompositionColor(context.ColorMode())
-		op.CompositionBorderWidth = float32(textCursorWidth(context))
-	} else {
-		op.DrawComposition = false
-	}
-	textutil.Draw(textBounds, dst, t.textToDraw(context, true), op)
-}
-
-func (t *Text) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {
-	return t.textSize(context, constraints, false)
-}
-
-func (t *Text) boldTextSize(context *guigui.Context, constraints guigui.Constraints) image.Point {
-	return t.textSize(context, constraints, true)
-}
-
-func (t *Text) textSize(context *guigui.Context, constraints guigui.Constraints, forceBold bool) image.Point {
-	constraintWidth := math.MaxInt
-	if w, ok := constraints.FixedWidth(); ok {
-		constraintWidth = w
-	}
-	if constraintWidth == 0 {
-		constraintWidth = 1
-	}
-
-	bold := t.bold || forceBold
-	key := newTextSizeCacheKey(t.autoWrap, bold)
-	for i := range t.cachedTextSizes[key] {
-		// Use a pointer to avoid runtime.duffcopy.
-		entry := &t.cachedTextSizes[key][i]
-		if entry.constraintWidth == 0 {
-			continue
-		}
-		if entry.constraintWidth != constraintWidth {
-			continue
-		}
-		if i == 0 {
-			return entry.size
-		}
-
-		// Move the used entry to the head.
-		e := *entry
-		copy(t.cachedTextSizes[key][1:i+1], t.cachedTextSizes[key][:i])
-		t.cachedTextSizes[key][0] = e
-		return e.size
-	}
-
-	txt := t.textToDraw(context, true)
-	ellipsisString := t.ellipsisString
-	if t.editable {
-		ellipsisString = ""
-	}
-	w, h := textutil.Measure(constraintWidth, txt, t.autoWrap, t.face(context, bold), t.lineHeight(context), t.actualTabWidth(context), t.keepTailingSpace, ellipsisString)
-	// If width is 0, the text's bounds and visible bounds are empty, and nothing including its cursor is rendered.
-	// Force to set a positive number as the width.
-	w = max(w, 1)
-
-	s := image.Pt(int(math.Ceil(w)), int(math.Ceil(h)))
-
-	// Put the new entry at the head.
-	copy(t.cachedTextSizes[key][1:], t.cachedTextSizes[key][:])
-	t.cachedTextSizes[key][0] = cachedTextSizeEntry{
-		constraintWidth: constraintWidth,
-		size:            s,
-	}
-
-	return s
-}
-
-func (t *Text) CursorShape(context *guigui.Context, widgetBounds *guigui.WidgetBounds) (ebiten.CursorShapeType, bool) {
-	if t.selectable || t.editable {
-		return ebiten.CursorShapeText, true
-	}
-	return 0, false
-}
-
-func (t *Text) cursorPosition(context *guigui.Context, widgetBounds *guigui.WidgetBounds) (position textutil.TextPosition, ok bool) {
-	if !context.IsFocused(t) {
-		return textutil.TextPosition{}, false
-	}
-	if !t.editable {
-		return textutil.TextPosition{}, false
-	}
-	start, end := t.field.Selection()
-	if start < 0 {
-		return textutil.TextPosition{}, false
-	}
-	if end < 0 {
-		return textutil.TextPosition{}, false
-	}
-
-	_, e, ok := t.selectionToDraw(context)
-	if !ok {
-		return textutil.TextPosition{}, false
-	}
-
-	return t.textPosition(context, widgetBounds.Bounds(), e, true)
-}
-
-func (t *Text) textIndexFromPosition(context *guigui.Context, textBounds image.Rectangle, position image.Point, showComposition bool) int {
-	textContentBounds := t.textContentBounds(context, textBounds)
-	if position.Y < textContentBounds.Min.Y {
-		return 0
-	}
-	txt := t.textToDraw(context, showComposition)
-	if position.Y >= textContentBounds.Max.Y {
-		return len(txt)
-	}
-	op := &textutil.Options{
-		AutoWrap:         t.autoWrap,
-		Face:             t.face(context, false),
-		LineHeight:       t.lineHeight(context),
-		HorizontalAlign:  textutil.HorizontalAlign(t.hAlign),
-		VerticalAlign:    textutil.VerticalAlign(t.vAlign),
-		TabWidth:         t.actualTabWidth(context),
-		KeepTailingSpace: t.keepTailingSpace,
-	}
-	position = position.Sub(textContentBounds.Min)
-	idx := textutil.TextIndexFromPosition(textContentBounds.Dx(), position, txt, op)
-	if idx < 0 || idx > len(txt) {
-		return -1
-	}
-	return idx
-}
-
-func (t *Text) textPosition(context *guigui.Context, bounds image.Rectangle, index int, showComposition bool) (position textutil.TextPosition, ok bool) {
-	textBounds := t.textContentBounds(context, bounds)
-	txt := t.textToDraw(context, showComposition)
-	op := &textutil.Options{
-		AutoWrap:         t.autoWrap,
-		Face:             t.face(context, false),
-		LineHeight:       t.lineHeight(context),
-		HorizontalAlign:  textutil.HorizontalAlign(t.hAlign),
-		VerticalAlign:    textutil.VerticalAlign(t.vAlign),
-		TabWidth:         t.actualTabWidth(context),
-		KeepTailingSpace: t.keepTailingSpace,
-	}
-	pos0, pos1, count := textutil.TextPositionFromIndex(textBounds.Dx(), txt, index, op)
-	if count == 0 {
-		return textutil.TextPosition{}, false
-	}
-	pos := pos0
-	if count == 2 {
-		pos = pos1
-	}
-	return textutil.TextPosition{
-		X:      pos.X + float64(textBounds.Min.X),
-		Top:    pos.Top + float64(textBounds.Min.Y),
-		Bottom: pos.Bottom + float64(textBounds.Min.Y),
-	}, true
-}
-
-func textCursorWidth(context *guigui.Context) int {
-	return int(math.Ceil(2 * context.Scale()))
-}
-
-func (t *Text) cursorBounds(context *guigui.Context, widgetBounds *guigui.WidgetBounds) image.Rectangle {
-	pos, ok := t.cursorPosition(context, widgetBounds)
-	if !ok {
-		return image.Rectangle{}
-	}
-	w := textCursorWidth(context)
-	paddingTop := 2 * t.scale() * context.Scale()
-	paddingBottom := 1 * t.scale() * context.Scale()
-	return image.Rect(int(pos.X)-w/2, int(pos.Top+paddingTop), int(pos.X)+w/2, int(pos.Bottom-paddingBottom))
-}
-
-func (t *Text) setPaddingForScrollOffset(padding guigui.Padding) {
-	t.paddingForScrollOffset = padding
-}
-
-func (t *Text) adjustScrollOffset(context *guigui.Context, widgetBounds *guigui.WidgetBounds) (dx, dy float64) {
-	start, end, ok := t.selectionToDraw(context)
-	if !ok {
-		return
-	}
-	if t.prevStart == start && t.prevEnd == end && !t.dragging {
-		return
-	}
-	t.prevStart = start
-	t.prevEnd = end
-
-	textBounds := widgetBounds.Bounds()
-	textVisibleBounds := widgetBounds.VisibleBounds()
-
-	cx, cy := ebiten.CursorPosition()
-	if pos, ok := t.textPosition(context, textBounds, end, true); ok {
-		var deltaX, deltaY float64
-		if t.dragging {
-			deltaX = float64(textVisibleBounds.Max.X) - float64(cx) - float64(t.paddingForScrollOffset.End)
-			deltaY = float64(textVisibleBounds.Max.Y) - float64(cy) - float64(t.paddingForScrollOffset.Bottom)
-			if cx > textVisibleBounds.Max.X {
-				deltaX /= 4
-			} else {
-				deltaX = 0
-			}
-			if cy > textVisibleBounds.Max.Y {
-				deltaY /= 4
-			} else {
-				deltaY = 0
-			}
-		} else {
-			deltaX = float64(textVisibleBounds.Max.X) - pos.X - float64(t.paddingForScrollOffset.End)
-			deltaY = float64(textVisibleBounds.Max.Y) - pos.Bottom - float64(t.paddingForScrollOffset.Bottom)
-		}
-		deltaX = min(deltaX, 0)
-		deltaY = min(deltaY, 0)
-		dx += deltaX
-		dy += deltaY
-	}
-	if pos, ok := t.textPosition(context, textBounds, start, true); ok {
-		var deltaX, deltaY float64
-		if t.dragging {
-			deltaX = float64(textVisibleBounds.Min.X) - float64(cx) + float64(t.paddingForScrollOffset.Start)
-			deltaY = float64(textVisibleBounds.Min.Y) - float64(cy) + float64(t.paddingForScrollOffset.Top)
-			if cx < textVisibleBounds.Min.X {
-				deltaX /= 4
-			} else {
-				deltaX = 0
-			}
-			if cy < textVisibleBounds.Min.Y {
-				deltaY /= 4
-			} else {
-				deltaY = 0
-			}
-		} else {
-			deltaX = float64(textVisibleBounds.Min.X) - pos.X + float64(t.paddingForScrollOffset.Start)
-			deltaY = float64(textVisibleBounds.Min.Y) - pos.Top + float64(t.paddingForScrollOffset.Top)
-		}
-		deltaX = max(deltaX, 0)
-		deltaY = max(deltaY, 0)
-		dx += deltaX
-		dy += deltaY
-	}
-	return dx, dy
+// SetMaskRune sets the character drawn in place of each grapheme cluster of the
+// value. A non-zero rune masks the text and forces it to a single line; the
+// zero value renders it normally.
+func (t *Text) SetMaskRune(maskRune rune) {
+	t.core.SetMaskRune(maskRune)
 }
 
 func (t *Text) CanCut() bool {
-	if !t.editable {
-		return false
-	}
-	start, end := t.field.Selection()
-	return start != end
+	return t.core.CanCut()
 }
 
 func (t *Text) CanCopy() bool {
-	start, end := t.field.Selection()
-	return start != end
+	return t.core.CanCopy()
 }
 
 func (t *Text) CanPaste() bool {
-	if !t.editable {
-		return false
-	}
-	ct, err := clipboard.ReadAll()
-	if err != nil {
-		slog.Error(err.Error())
-		return false
-	}
-	return len(ct) > 0
+	return t.core.CanPaste()
 }
 
 func (t *Text) CanUndo() bool {
-	if !t.editable {
-		return false
-	}
-	return t.field.CanUndo()
+	return t.core.CanUndo()
 }
 
 func (t *Text) CanRedo() bool {
-	if !t.editable {
-		return false
-	}
-	return t.field.CanRedo()
+	return t.core.CanRedo()
 }
 
 func (t *Text) Cut() bool {
-	start, end := t.field.Selection()
-	if start == end {
-		return false
-	}
-	if err := clipboard.WriteAll(t.bytesValueWithRange(start, end)); err != nil {
-		slog.Error(err.Error())
-		return false
-	}
-	t.replaceTextAtSelection("")
-	return true
+	return t.core.Cut()
 }
 
 func (t *Text) Copy() bool {
-	start, end := t.field.Selection()
-	if start == end {
-		return false
-	}
-	if err := clipboard.WriteAll(t.bytesValueWithRange(start, end)); err != nil {
-		slog.Error(err.Error())
-		return false
-	}
-	return true
+	return t.core.Copy()
 }
 
 func (t *Text) Paste() bool {
-	ct, err := clipboard.ReadAll()
-	if err != nil {
-		slog.Error(err.Error())
-		return false
-	}
-	t.replaceTextAtSelection(string(ct))
-	return true
+	return t.core.Paste()
+}
+
+// PasteWithoutStyles pastes the clipboard text without the ranged styles
+// copied along with it, even when the widget is rich text editable. The
+// inserted text adopts the style of the surrounding text.
+func (t *Text) PasteWithoutStyles() bool {
+	return t.core.PasteWithoutStyles()
 }
 
 func (t *Text) Undo() bool {
-	if !t.field.CanUndo() {
-		return false
-	}
-	t.field.Undo()
-	t.resetCachedTextSize()
-	return true
+	return t.core.Undo()
 }
 
 func (t *Text) Redo() bool {
-	if !t.field.CanRedo() {
-		return false
-	}
-	t.field.Redo()
-	t.resetCachedTextSize()
-	return true
-}
-
-type textCursor struct {
-	guigui.DefaultWidget
-
-	text *Text
-
-	counter   int
-	prevAlpha float64
-	prevPos   textutil.TextPosition
-	prevOK    bool
-}
-
-func (t *textCursor) resetCounter() {
-	t.counter = 0
-}
-
-func (t *textCursor) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
-	pos, ok := t.text.cursorPosition(context, widgetBounds)
-	if t.prevPos != pos {
-		t.resetCounter()
-	}
-	t.prevPos = pos
-	t.prevOK = ok
-
-	t.counter++
-	if a := t.alpha(context, widgetBounds, t.text); t.prevAlpha != a {
-		t.prevAlpha = a
-		guigui.RequestRedraw(t)
-	}
-	return nil
-}
-
-func (t *textCursor) alpha(context *guigui.Context, widgetBounds *guigui.WidgetBounds, text *Text) float64 {
-	if _, ok := text.cursorPosition(context, widgetBounds); !ok {
-		return 0
-	}
-	s, e, ok := text.selectionToDraw(context)
-	if !ok {
-		return 0
-	}
-	if s != e {
-		return 0
-	}
-	if text.cursorStatic {
-		return 1
-	}
-	offset := ebiten.TPS() / 2
-	if t.counter <= offset {
-		return 1
-	}
-	interval := ebiten.TPS()
-	c := (t.counter - offset) % interval
-	if c < interval/5 {
-		return 1 - float64(c)/float64(interval/5)
-	}
-	if c < interval*2/5 {
-		return 0
-	}
-	if c < interval*3/5 {
-		return float64(c-interval*2/5) / float64(interval/5)
-	}
-	return 1
-}
-
-func (t *textCursor) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
-	alpha := t.alpha(context, widgetBounds, t.text)
-	if alpha == 0 {
-		return
-	}
-	b := widgetBounds.Bounds()
-	clr := draw.ScaleAlpha(draw.Color2(context.ColorMode(), draw.SemanticColorAccent, 0.5, 0.6), alpha)
-	basicwidgetdraw.DrawRoundedRect(context, dst, b, clr, b.Dx()/2)
-}
-
-func replaceNewLinesWithSpace(text string, start, end int) (string, int, int) {
-	var buf strings.Builder
-	for {
-		pos, len := textutil.FirstLineBreakPositionAndLen(text)
-		if len == 0 {
-			buf.WriteString(text)
-			break
-		}
-		buf.WriteString(text[:pos])
-		origLen := buf.Len()
-		buf.WriteString(" ")
-		if diff := len - 1; diff > 0 {
-			if origLen < start {
-				if start >= origLen+len {
-					start -= diff
-				} else {
-					// This is a very rare case, e.g. the position is in between '\r' and '\n'.
-					start = origLen + 1
-				}
-			}
-			if origLen < end {
-				if end >= origLen+len {
-					end -= diff
-				} else {
-					end = origLen + 1
-				}
-			}
-		}
-		text = text[pos+len:]
-	}
-	text = buf.String()
-
-	return text, start, end
-}
-
-type stringBuilderWithRange struct {
-	buf      []byte
-	start    int
-	endPlus1 int
-	offset   int
-}
-
-func (s *stringBuilderWithRange) Reset() {
-	s.buf = s.buf[:0]
-	s.start = 0
-	s.endPlus1 = 0
-	s.offset = 0
-}
-
-func (s *stringBuilderWithRange) ResetWithRange(start, end int) {
-	s.buf = s.buf[:0]
-	s.start = start
-	s.endPlus1 = end + 1
-	s.offset = 0
-}
-
-func (s *stringBuilderWithRange) Write(b []byte) (int, error) {
-	origN := len(b)
-	defer func() {
-		s.offset += origN
-	}()
-
-	start := s.start
-	end := math.MaxInt
-	if s.endPlus1 > 0 {
-		end = s.endPlus1 - 1
-	}
-
-	// Calculate the intersection of [s.offset, s.offset+len(b)) and [start, end).
-	idx0 := max(s.offset, start)
-	idx1 := min(s.offset+len(b), end)
-
-	if idx0 >= idx1 {
-		return origN, nil
-	}
-
-	s.buf = append(s.buf, b[idx0-s.offset:idx1-s.offset]...)
-	return origN, nil
-}
-
-func (s *stringBuilderWithRange) String() string {
-	return string(s.buf)
-}
-
-func (s *stringBuilderWithRange) Bytes() []byte {
-	return s.buf
-}
-
-type stringEqualChecker struct {
-	str    string
-	pos    int
-	result bool
-}
-
-func (s *stringEqualChecker) Reset(str string) {
-	s.str = str
-	s.pos = 0
-	s.result = true
-}
-
-func (s *stringEqualChecker) Result() bool {
-	if s.pos != len(s.str) {
-		return false
-	}
-	return s.result
-}
-
-func (s *stringEqualChecker) Write(b []byte) (int, error) {
-	if s.pos+len(b) > len(s.str) {
-		s.result = false
-		return 0, io.EOF
-	}
-	if !bytes.Equal([]byte(s.str[s.pos:s.pos+len(b)]), b) {
-		s.result = false
-		return 0, io.EOF
-	}
-	s.pos += len(b)
-	return len(b), nil
+	return t.core.Redo()
 }

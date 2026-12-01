@@ -14,11 +14,14 @@ import (
 type Buttons struct {
 	guigui.DefaultWidget
 
+	buttonsFormPanel    basicwidget.Panel
 	buttonsForm         basicwidget.Form
 	buttonText          basicwidget.Text
 	button              basicwidget.Button
 	primaryButtonText   basicwidget.Text
 	primaryButton       basicwidget.Button
+	pressedButtonText   basicwidget.Text
+	pressedButton       basicwidget.Button
 	textIconButton1Text basicwidget.Text
 	textIconButton1     guigui.WidgetWithSize[*basicwidget.Button]
 	textIconButton2Text basicwidget.Text
@@ -36,8 +39,12 @@ type Buttons struct {
 }
 
 func (b *Buttons) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
-	adder.AddWidget(&b.buttonsForm)
+	adder.AddWidget(&b.buttonsFormPanel)
 	adder.AddWidget(&b.configForm)
+
+	b.buttonsFormPanel.SetContent(&b.buttonsForm)
+	b.buttonsFormPanel.SetAutoBorder(true)
+	b.buttonsFormPanel.SetContentConstraints(basicwidget.PanelContentConstraintsFixedWidth)
 
 	v, ok := context.Env(b, modelKeyModel)
 	if !ok {
@@ -56,9 +63,18 @@ func (b *Buttons) Build(context *guigui.Context, adder *guigui.ChildAdder) error
 	b.primaryButton.SetType(basicwidget.ButtonTypePrimary)
 	context.SetEnabled(&b.primaryButton, model.Buttons().Enabled())
 
+	b.pressedButtonText.SetValue("Button w/ pressed state")
+	b.pressedButton.SetText("Button")
+	b.pressedButton.SetToggleable(true)
+	b.pressedButton.SetPressed(model.Buttons().Pressed())
+	b.pressedButton.OnDown(func(context *guigui.Context) {
+		model.Buttons().SetPressed(!model.Buttons().Pressed())
+	})
+	context.SetEnabled(&b.pressedButton, model.Buttons().Enabled())
+
 	b.textIconButton1Text.SetValue("Button w/ text and icon (1)")
 	b.textIconButton1.Widget().SetText("Button")
-	img, err := theImageCache.GetMonochrome("check", context.ColorMode())
+	img, err := theImageLoader.MonochromeImage("check", context.ColorMode())
 	if err != nil {
 		return err
 	}
@@ -74,7 +90,7 @@ func (b *Buttons) Build(context *guigui.Context, adder *guigui.ChildAdder) error
 	b.textIconButton2.SetFixedWidth(6 * u)
 
 	b.imageButtonText.SetValue("Image button")
-	img, err = theImageCache.Get("gopher_center")
+	img, err = theImageLoader.Image("gopher_center")
 	if err != nil {
 		return err
 	}
@@ -93,6 +109,10 @@ func (b *Buttons) Build(context *guigui.Context, adder *guigui.ChildAdder) error
 		{
 			PrimaryWidget:   &b.primaryButtonText,
 			SecondaryWidget: &b.primaryButton,
+		},
+		{
+			PrimaryWidget:   &b.pressedButtonText,
+			SecondaryWidget: &b.pressedButton,
 		},
 		{
 			PrimaryWidget:   &b.textIconButton1Text,
@@ -133,10 +153,8 @@ func (b *Buttons) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBou
 	b.layoutItems = slices.Delete(b.layoutItems, 0, len(b.layoutItems))
 	b.layoutItems = append(b.layoutItems,
 		guigui.LinearLayoutItem{
-			Widget: &b.buttonsForm,
-		},
-		guigui.LinearLayoutItem{
-			Size: guigui.FlexibleSize(1),
+			Widget: &b.buttonsFormPanel,
+			Size:   guigui.FlexibleSize(1),
 		},
 		guigui.LinearLayoutItem{
 			Widget: &b.configForm,

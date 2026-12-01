@@ -87,6 +87,7 @@ func (c *Combobox) SupportText() string {
 
 // SetSupportText sets the support text displayed below the combobox.
 // The support text is shown in a subdued color, or in a danger color when the error state is true.
+// A line break starts a new line.
 func (c *Combobox) SetSupportText(text string) {
 	c.textInput.SetSupportText(text)
 }
@@ -110,7 +111,7 @@ func (c *Combobox) OnValueChanged(f func(context *guigui.Context, value string, 
 
 func (c *Combobox) updateFilteredItems() {
 	input := strings.ToLower(c.textInput.Value())
-	c.filteredItems = c.filteredItems[:0]
+	c.filteredItems = slices.Delete(c.filteredItems, 0, len(c.filteredItems))
 	for _, item := range c.items {
 		if input == "" || strings.Contains(strings.ToLower(item), input) {
 			c.filteredItems = append(c.filteredItems, PopupMenuItem[string]{
@@ -172,7 +173,7 @@ func (c *Combobox) Build(context *guigui.Context, adder *guigui.ChildAdder) erro
 
 	c.popupMenu.setModal(false)
 	context.DelegateFocus(c, &c.textInput)
-	context.SetButtonInputReceptive(c, c.popupMenu.IsOpen())
+	c.popupMenu.setButtonInputReceptiveWhileUnfocused(true)
 
 	c.updateFilteredItems()
 	if len(c.filteredItems) == 0 && c.popupMenu.IsOpen() {
@@ -190,7 +191,7 @@ func (c *Combobox) Build(context *guigui.Context, adder *guigui.ChildAdder) erro
 			c.highlightClosestCandidate(strings.ToLower(text))
 			if len(c.filteredItems) == 0 {
 				c.popupMenu.SetOpen(false)
-			} else if !c.popupMenu.IsOpen() && context.IsFocusedOrHasFocusedChild(&c.textInput) {
+			} else if !c.popupMenu.IsOpen() && context.IsFocusedOrHasFocusedDescendant(&c.textInput) {
 				c.popupMenu.SetOpen(true)
 			}
 			guigui.DispatchEvent(c, comboboxEventValueChanged, text, false)
@@ -241,7 +242,7 @@ func (c *Combobox) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBo
 }
 
 func (c *Combobox) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
-	focused := context.IsFocusedOrHasFocusedChild(&c.textInput)
+	focused := context.IsFocusedOrHasFocusedDescendant(&c.textInput)
 
 	if focused && !c.prevFocused {
 		// Focus gained: open popup if there are items.

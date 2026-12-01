@@ -11,47 +11,15 @@ import (
 	"log/slog"
 	"maps"
 	"math"
-	"os"
+	"runtime"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/vector"
-	"github.com/zeebo/xxh3"
+
+	"github.com/guigui-gui/guigui/internal/debugmode"
 )
-
-type debugMode struct {
-	showRenderingRegions bool
-	showBuildLogs        bool
-	showInputLogs        bool
-	deviceScale          float64
-}
-
-var theDebugMode debugMode
-
-func init() {
-	for token := range strings.SplitSeq(os.Getenv("GUIGUI_DEBUG"), ",") {
-		switch {
-		case token == "showrenderingregions":
-			theDebugMode.showRenderingRegions = true
-		case token == "showbuildlogs":
-			theDebugMode.showBuildLogs = true
-		case token == "showinputlogs":
-			theDebugMode.showInputLogs = true
-		case strings.HasPrefix(token, "devicescale="):
-			f, err := strconv.ParseFloat(token[len("devicescale="):], 64)
-			if err != nil {
-				slog.Error(err.Error())
-			}
-			theDebugMode.deviceScale = f
-		case token == "":
-		default:
-			slog.Warn("unknown debug option", "option", token)
-		}
-	}
-}
 
 type invalidatedRegionsForDebugItem struct {
 	region image.Rectangle
@@ -116,8 +84,17 @@ type app struct {
 	// maybeHitWidgets includes all the widgets regardless of their Visibility and Passthrough states.
 	maybeHitWidgets []widgetAndLayer
 
+	// maybeHitWidgetsInvalidated forces the next updateHitWidgets call to rebuild
+	// maybeHitWidgets even when the cursor has not moved and the layout has not
+	// changed. It is set when a widget leaves the tree so maybeHitWidgets does not
+	// keep the widget reachable for the GC.
+	maybeHitWidgetsInvalidated bool
+
+	// tmpHitWidgets is reused by isWidgetHitAt for hit tests at arbitrary points.
+	tmpHitWidgets []widgetAndLayer
+
 	redrawRequestedRegions           redrawRequests
-	redrawAndRebuildRequestedRegions redrawRequests
+	rebuildAndRedrawRequestedRegions redrawRequests
 	regionsToDraw                    image.Rectangle
 
 	invalidatedRegionsForDebug []invalidatedRegionsForDebugItem
@@ -130,6 +107,7 @@ type app struct {
 	lastScreenHeight   float64
 	lastCursorPosition image.Point
 	lastColorMode      ebiten.ColorMode
+	lastFocused        bool
 
 	inputState inputState
 
@@ -151,9 +129,14 @@ type app struct {
 	// reallocate a fresh backing array every time.
 	bounds3DsPool sync.Pool
 
-	// hasDirtyWidgets is true when any widget has rebuildRequested, redrawRequested, or eventDispatched set.
-	// This allows settleRedrawAndRebuildState to skip iterating widgetList when nothing is dirty.
+	// hasDirtyWidgets is true when any widget has a non-empty redrawReasons set or eventDispatched set.
+	// This allows settleRebuildAndRedrawState to skip iterating widgetList when nothing is dirty.
 	hasDirtyWidgets bool
+
+	// treeRebuildRequested is set by [RequestRebuild] to force a whole-tree rebuild on the next
+	// build+layout cycle. It is independent of any redraw region: a rebuild does not by itself
+	// repaint anything, so callers that also need pixels refreshed must call [RequestRedraw].
+	treeRebuildRequested bool
 
 	// stateKeyCheckPending is true when widget state may have changed since the last
 	// [app.checkStateKeys] run. It is set by widget phases (Build, Layout, Tick, HandleInput)
@@ -170,11 +153,11 @@ type app struct {
 }
 
 // widgetStateKey runs widget.WriteStateKey into the shared writer and returns
-// the resulting 128-bit hash. The writer is reset before the call.
-func (a *app) widgetStateKey(widget Widget) xxh3.Uint128 {
+// the resulting 64-bit hash. The writer is reset before the call.
+func (a *app) widgetStateKey(widget Widget) uint64 {
 	a.stateKeyWriter.reset()
-	widget.WriteStateKey(&a.stateKeyWriter)
-	return a.stateKeyWriter.sum128()
+	widget.WriteStateKey(&a.context, &a.stateKeyWriter)
+	return a.stateKeyWriter.sum64()
 }
 
 var theApp app
@@ -186,6 +169,11 @@ type RunOptions struct {
 	WindowMaxSize  image.Point
 	WindowFloating bool
 	AppScale       float64
+
+	// ApplePressAndHoldDelegated indicates whether RunGameOptions.ApplePressAndHoldEnabled controls
+	// the macOS press-and-hold feature. When false, the feature is enabled regardless of
+	// RunGameOptions.
+	ApplePressAndHoldDelegated bool
 
 	RunGameOptions *ebiten.RunGameOptions
 }
@@ -242,13 +230,17 @@ func RunWithCustomFunc(root Widget, options *RunOptions, f func(game ebiten.Game
 	if eop.ColorSpace == ebiten.ColorSpaceDefault {
 		eop.ColorSpace = ebiten.ColorSpaceSRGB
 	}
+	// Prefer the press-and-hold feature for text editing.
+	if !options.ApplePressAndHoldDelegated {
+		eop.ApplePressAndHoldEnabled = true
+	}
 
 	return f(a, &eop)
 }
 
 func deviceScaleFactor() float64 {
-	if theDebugMode.deviceScale != 0 {
-		return theDebugMode.deviceScale
+	if s := debugmode.DeviceScale(); s != 0 {
+		return s
 	}
 	// Calling ebiten.Monitor() seems pretty expensive. Do not call this often.
 	// TODO: Ebitengine should be fixed.
@@ -265,30 +257,27 @@ func (a *app) focusWidget(widget Widget) {
 	}
 	a.clearFocusAncestorFlags()
 	if a.focusedWidget != nil {
-		RequestRebuild(a.focusedWidget)
 		DispatchEvent(a.focusedWidget, widgetEventFocusChanged, false)
 	}
 	a.focusedWidget = widget
 	if a.focusedWidget != nil {
-		RequestRebuild(a.focusedWidget)
 		DispatchEvent(a.focusedWidget, widgetEventFocusChanged, true)
 	}
 	a.setFocusAncestorFlags()
 
 	// Redraw the entire screen, as any widgets can be affected by the focus change (#283).
-	// requestRedrawReasonFocus also requests rebuilding a tree.
-	a.requestRedraw(a.bounds(), requestRedrawReasonFocus, nil)
+	a.requestRebuildAndRedrawScreen(requestRedrawReasonWidgetFocus)
 }
 
 func (a *app) clearFocusAncestorFlags() {
 	for w := a.focusedWidget; w != nil; w = w.widgetState().parent {
-		w.widgetState().focusedOrHasFocusedChild = false
+		w.widgetState().focusedOrHasFocusedDescendant = false
 	}
 }
 
 func (a *app) setFocusAncestorFlags() {
 	for w := a.focusedWidget; w != nil; w = w.widgetState().parent {
-		w.widgetState().focusedOrHasFocusedChild = true
+		w.widgetState().focusedOrHasFocusedDescendant = true
 	}
 }
 
@@ -299,20 +288,20 @@ func (a *app) setButtonInputReceptiveAncestorFlags() {
 		}
 		for w := widget; w != nil; w = w.widgetState().parent {
 			ws := w.widgetState()
-			if ws.buttonInputReceptiveOrHasReceptiveChild {
+			if ws.buttonInputReceptiveOrHasReceptiveDescendant {
 				break
 			}
-			ws.buttonInputReceptiveOrHasReceptiveChild = true
+			ws.buttonInputReceptiveOrHasReceptiveDescendant = true
 		}
 	}
 }
 
-// settleRedrawAndRebuildState collects pending widget redraw/rebuild requests,
+// settleRebuildAndRedrawState collects pending widget redraw/rebuild requests,
 // determines which phases are required for the next buildAndLayoutWidgets call,
 // accumulates draw regions into regionsToDraw, and resets the region buffers.
 // It performs a single pass over the widget list to collect both redraw requests
 // and event-dispatched widgets.
-func (a *app) settleRedrawAndRebuildState(inputHandledWidget Widget) {
+func (a *app) settleRebuildAndRedrawState(inputHandledWidget Widget) {
 	// Detect [Widget.WriteStateKey] changes since the last [Widget.Build] and flag rebuilds accordingly.
 	// This lets widgets skip explicit [RequestRebuild] calls for state they expose via [Widget.WriteStateKey].
 	a.checkStateKeys()
@@ -324,20 +313,11 @@ func (a *app) settleRedrawAndRebuildState(inputHandledWidget Widget) {
 		a.hasDirtyWidgets = false
 		for _, widget := range a.widgetList {
 			widgetState := widget.widgetState()
-			if widgetState.rebuildRequested || widgetState.redrawRequested {
+			if !widgetState.redrawReasons.empty() {
 				if vb := a.context.visibleBounds(widgetState); !vb.Empty() {
-					var reason requestRedrawReason
-					if widgetState.rebuildRequested {
-						reason = widgetState.redrawReasonOnRebuild
-					} else {
-						reason = requestRedrawReasonRedrawWidget
-					}
-					a.requestRedrawWidget(widget, reason)
+					a.enqueueRedrawWidget(widget, widgetState.redrawReasons)
 				}
-				widgetState.rebuildRequested = false
-				widgetState.rebuildRequestedAt = ""
-				widgetState.redrawReasonOnRebuild = 0
-				widgetState.redrawRequested = false
+				widgetState.redrawReasons.clear()
 				widgetState.redrawRequestedAt = ""
 			}
 			if widgetState.eventDispatched {
@@ -353,28 +333,35 @@ func (a *app) settleRedrawAndRebuildState(inputHandledWidget Widget) {
 	a.requiredPhases = requiredPhasesNone
 	if dispatchedWidget != nil {
 		a.requiredPhases = a.requiredPhases.addBuild()
-		if theDebugMode.showBuildLogs {
+		if debugmode.ShowBuildLogs() {
 			slog.Info("rebuilding tree next time: event dispatched", "widget", fmt.Sprintf("%T", dispatchedWidget))
 		}
 	}
 	if inputHandledWidget != nil {
 		a.requiredPhases = a.requiredPhases.addBuild()
-		if theDebugMode.showBuildLogs {
+		if debugmode.ShowBuildLogs() {
 			slog.Info("rebuilding tree next time: input handled", "widget", fmt.Sprintf("%T", inputHandledWidget))
 		}
 	}
-	if !a.redrawAndRebuildRequestedRegions.empty() {
+	if !a.rebuildAndRedrawRequestedRegions.empty() {
 		a.requiredPhases = a.requiredPhases.addBuild()
-		if theDebugMode.showBuildLogs {
-			slog.Info("rebuilding tree next time: region redraw requested", "region", a.redrawAndRebuildRequestedRegions)
+		if debugmode.ShowBuildLogs() {
+			slog.Info("rebuilding tree next time: region redraw requested", "region", a.rebuildAndRedrawRequestedRegions)
+		}
+	}
+	if a.treeRebuildRequested {
+		a.treeRebuildRequested = false
+		a.requiredPhases = a.requiredPhases.addBuild()
+		if debugmode.ShowBuildLogs() {
+			slog.Info("rebuilding tree next time: rebuild requested")
 		}
 	}
 
 	a.regionsToDraw = a.redrawRequestedRegions.union(a.regionsToDraw)
-	a.regionsToDraw = a.redrawAndRebuildRequestedRegions.union(a.regionsToDraw)
+	a.regionsToDraw = a.rebuildAndRedrawRequestedRegions.union(a.regionsToDraw)
 
 	a.redrawRequestedRegions.reset()
-	a.redrawAndRebuildRequestedRegions.reset()
+	a.rebuildAndRedrawRequestedRegions.reset()
 }
 
 func (a *app) Update() error {
@@ -386,16 +373,44 @@ func (a *app) Update() error {
 
 	if s := deviceScaleFactor(); a.deviceScale != s {
 		a.deviceScale = s
-		a.requestRebuild(a.root.widgetState(), requestRedrawReasonScreenDeviceScale)
+		a.requestRebuildAndRedrawScreen(requestRedrawReasonScreenDeviceScale)
 	}
 
 	if a.context.ColorMode() != a.lastColorMode {
 		a.lastColorMode = a.context.ColorMode()
-		a.requestRebuild(a.root.widgetState(), requestRedrawReasonColorMode)
+		a.requestRebuildAndRedrawScreen(requestRedrawReasonColorMode)
+	}
+
+	if focused := ebiten.IsFocused(); focused != a.lastFocused {
+		a.lastFocused = focused
+		// On regaining focus, redraw the entire screen: the screen is not cleared
+		// every frame, so regions changed while unfocused (e.g. a popup fading out
+		// off-screen) would otherwise never be repainted.
+		if focused {
+			a.requestRebuildAndRedrawScreen(requestRedrawReasonAppFocus)
+		}
 	}
 
 	rootState := a.root.widgetState()
 	rootState.bounds = a.bounds()
+
+	// Invalidate the entire screen if the screen size has changed. This must run
+	// before the build and layout passes below so the widgets are re-laid out to
+	// the new size in the same frame the redraw is requested. Otherwise the
+	// newly exposed area is cleared but left unpainted until the next frame,
+	// which shows through as a black edge while the window is being resized.
+	var screenInvalidated bool
+	if a.lastScreenWidth != a.screenWidth {
+		screenInvalidated = true
+		a.lastScreenWidth = a.screenWidth
+	}
+	if a.lastScreenHeight != a.screenHeight {
+		screenInvalidated = true
+		a.lastScreenHeight = a.screenHeight
+	}
+	if screenInvalidated {
+		a.requestRebuildAndRedrawScreen(requestRedrawReasonScreenSize)
+	}
 
 	// Call the first buildWidgets.
 	if layoutChanged, err := a.buildAndLayoutWidgets(); err != nil {
@@ -413,24 +428,32 @@ func (a *app) Update() error {
 			if !r.aborted {
 				inputHandledWidget = r.widget
 			}
-			if theDebugMode.showInputLogs {
+			if debugmode.ShowInputLogs() {
 				slog.Info("pointing input handled", "widget", fmt.Sprintf("%T", r.widget), "aborted", r.aborted)
 			}
 		}
 	}
+	// This gate covers only key handling, which depends on key input. A focused
+	// IME composer ([textinput.Composer]) is instead pumped every tick by its
+	// host widget (see basicwidget.Text's Tick), since an IME owning the
+	// keyboard reports composition updates with no key event.
+	//
+	// TODO: Run handleInputWidget on IME activity too (e.g. once Ebitengine
+	// exposes pending-IME-input state) so the composer is driven here uniformly
+	// and host widgets need no per-tick pump.
 	if a.inputState.isButtonActive() {
 		a.setButtonInputReceptiveAncestorFlags()
 		if r := a.handleInputWidget(handleInputTypeButton); r.widget != nil {
 			if !r.aborted {
 				inputHandledWidget = r.widget
 			}
-			if theDebugMode.showInputLogs {
+			if debugmode.ShowInputLogs() {
 				slog.Info("keyboard input handled", "widget", fmt.Sprintf("%T", r.widget), "aborted", r.aborted)
 			}
 		}
 	}
 
-	a.settleRedrawAndRebuildState(inputHandledWidget)
+	a.settleRebuildAndRedrawState(inputHandledWidget)
 
 	// Call the second buildWidgets to construct the widget tree again to reflect the latest state.
 	if layoutChanged, err := a.buildAndLayoutWidgets(); err != nil {
@@ -448,28 +471,15 @@ func (a *app) Update() error {
 		return err
 	}
 
-	// Invalidate the engire screen if the screen size is changed.
-	var screenInvalidated bool
-	if a.lastScreenWidth != a.screenWidth {
-		screenInvalidated = true
-		a.lastScreenWidth = a.screenWidth
-	}
-	if a.lastScreenHeight != a.screenHeight {
-		screenInvalidated = true
-		a.lastScreenHeight = a.screenHeight
-	}
-	if screenInvalidated {
-		a.requestRedraw(a.bounds(), requestRedrawReasonScreenSize, nil)
-	}
 	if layoutChangedInUpdate {
 		// Invalidate regions if a widget's children state is changed.
 		// A widget's bounds might be changed in Widget.Layout, so do this after building and layouting.
 		a.requestRedrawIfTreeChanged()
 	}
 
-	a.settleRedrawAndRebuildState(nil)
+	a.settleRebuildAndRedrawState(nil)
 
-	if theDebugMode.showRenderingRegions {
+	if debugmode.ShowRenderingRegions() {
 		// Update the regions in the reversed order to remove items.
 		for idx := len(a.invalidatedRegionsForDebug) - 1; idx >= 0; idx-- {
 			if a.invalidatedRegionsForDebug[idx].time > 0 {
@@ -499,7 +509,7 @@ func (a *app) Update() error {
 
 func (a *app) Draw(screen *ebiten.Image) {
 	origScreen := screen
-	if theDebugMode.showRenderingRegions {
+	if debugmode.ShowRenderingRegions() {
 		// As the screen is not cleered every frame, create offscreen here to keep the previous contents.
 		if a.offscreen != nil {
 			if a.offscreen.Bounds().Dx() != screen.Bounds().Dx() || a.offscreen.Bounds().Dy() != screen.Bounds().Dy() {
@@ -533,31 +543,30 @@ func (a *app) LayoutF(outsideWidth, outsideHeight float64) (float64, float64) {
 	return a.screenWidth, a.screenHeight
 }
 
-func (a *app) requestRedraw(region image.Rectangle, reason requestRedrawReason, widget Widget) {
-	switch reason {
-	case requestRedrawReasonRedrawWidget, requestRedrawReasonLayout:
-		a.redrawRequestedRegions.add(region, reason, widget)
-	default:
-		a.redrawAndRebuildRequestedRegions.add(region, reason, widget)
+func (a *app) enqueueRedrawRegion(region image.Rectangle, reasons requestRedrawReasons, widget Widget) {
+	if reasons.triggersRebuild() {
+		a.rebuildAndRedrawRequestedRegions.add(region, reasons, widget)
+	} else {
+		a.redrawRequestedRegions.add(region, reasons, widget)
 	}
 }
 
-func (a *app) requestRedrawWidget(widget Widget, reason requestRedrawReason) {
+func (a *app) enqueueRedrawWidget(widget Widget, reasons requestRedrawReasons) {
 	widgetState := widget.widgetState()
-	a.requestRedraw(a.context.visibleBounds(widgetState), reason, widget)
+	a.enqueueRedrawRegion(a.context.visibleBounds(widgetState), reasons, widget)
 	for _, child := range widgetState.children {
-		a.requestRedrawIfDifferentParentLayer(child, reason)
+		a.enqueueRedrawIfDifferentParentLayer(child, reasons)
 	}
 }
 
-func (a *app) requestRedrawIfDifferentParentLayer(widget Widget, reason requestRedrawReason) {
+func (a *app) enqueueRedrawIfDifferentParentLayer(widget Widget, reasons requestRedrawReasons) {
 	widgetState := widget.widgetState()
 	if widgetState.inDifferentLayerFromParent() {
-		a.requestRedrawWidget(widget, reason)
+		a.enqueueRedrawWidget(widget, reasons)
 		return
 	}
 	for _, child := range widgetState.children {
-		a.requestRedrawIfDifferentParentLayer(child, reason)
+		a.enqueueRedrawIfDifferentParentLayer(child, reasons)
 	}
 }
 
@@ -565,7 +574,7 @@ func (a *app) requestRedrawIfDifferentParentLayer(widget Widget, reason requestR
 // then updates the hit-test widget list. Build or layout may trigger further
 // rebuild/relayout requests, so this method loops until no more phases are
 // required or a maximum iteration count is reached. Between iterations,
-// settleRedrawAndRebuildState collects pending requests and determines whether
+// settleRebuildAndRedrawState collects pending requests and determines whether
 // another pass is needed.
 func (a *app) buildAndLayoutWidgets() (bool, error) {
 	const maxBuildLayoutIterations = 2
@@ -592,7 +601,7 @@ func (a *app) buildAndLayoutWidgets() (bool, error) {
 			break
 		}
 
-		a.settleRedrawAndRebuildState(nil)
+		a.settleRebuildAndRedrawState(nil)
 	}
 
 	a.updateHitWidgets(layoutChanged)
@@ -643,8 +652,8 @@ func (a *app) buildWidgets() error {
 		widgetState.enabledCacheValid = false
 		widgetState.passthroughCacheValid = false
 		widgetState.passthroughCache = false
-		widgetState.focusedOrHasFocusedChild = false
-		widgetState.buttonInputReceptiveOrHasReceptiveChild = false
+		widgetState.focusedOrHasFocusedDescendant = false
+		widgetState.buttonInputReceptiveOrHasReceptiveDescendant = false
 		// Do not reset bounds an zs here, as they are used to determine whether redraw is needed.
 	}
 
@@ -681,6 +690,7 @@ func (a *app) buildWidgets() error {
 		a.putBounds3Ds(ws.prev.currentBounds3D)
 		ws.prev.bounds3Ds = nil
 		ws.prev.currentBounds3D = nil
+		a.maybeHitWidgetsInvalidated = true
 	}
 
 	// Capture [Widget.WriteStateKey] snapshots so subsequent phases can detect state changes
@@ -697,7 +707,7 @@ func (a *app) buildWidgets() error {
 		newStateKey := a.widgetStateKey(widget)
 		newInternalStateKey := ws.internalStateKey()
 		if newStateKey != ws.capturedStateKey || newInternalStateKey != ws.capturedInternalStateKey {
-			requestRedraw(ws)
+			a.requestRedraw(ws, requestRedrawReasonStateKeyChangedForDraw)
 		}
 		ws.capturedStateKey = newStateKey
 		ws.capturedInternalStateKey = newInternalStateKey
@@ -719,17 +729,17 @@ func (a *app) checkStateKeys() {
 	a.stateKeyCheckPending = false
 	for _, widget := range a.widgetList {
 		ws := widget.widgetState()
-		if ws.rebuildRequested {
+		if ws.redrawReasons.has(requestRedrawReasonStateKeyChangedForBuild) {
 			continue
 		}
 		if ws.internalStateKey() != ws.capturedInternalStateKey {
-			a.requestRebuild(ws, requestRedrawReasonStateKeyChanged)
+			a.requestRedraw(ws, requestRedrawReasonStateKeyChangedForBuild)
 			continue
 		}
 		if a.widgetStateKey(widget) == ws.capturedStateKey {
 			continue
 		}
-		a.requestRebuild(ws, requestRedrawReasonStateKeyChanged)
+		a.requestRedraw(ws, requestRedrawReasonStateKeyChangedForBuild)
 	}
 }
 
@@ -768,10 +778,11 @@ func (a *app) layoutWidgets() {
 
 func (a *app) updateHitWidgets(layoutChanged bool) {
 	pt := image.Pt(ebiten.CursorPosition())
-	if !layoutChanged && pt == a.lastCursorPosition {
+	if !layoutChanged && !a.maybeHitWidgetsInvalidated && pt == a.lastCursorPosition {
 		return
 	}
 	a.lastCursorPosition = pt
+	a.maybeHitWidgetsInvalidated = false
 
 	a.maybeHitWidgets = slices.Delete(a.maybeHitWidgets, 0, len(a.maybeHitWidgets))
 	a.maybeHitWidgets = a.appendWidgetsAt(a.maybeHitWidgets, pt, a.root, true)
@@ -788,16 +799,16 @@ const (
 )
 
 func (a *app) handleInputWidget(typ handleInputType) HandleInputResult {
-	for i := len(a.layers) - 1; i >= 0; i-- {
-		layer := a.layers[i]
-		if r := a.doHandleInputWidget(typ, a.root, layer, a.context.IsFocused(a.root) || a.root.widgetState().buttonInputReceptive); r.IsHandled() {
+	for _, layer := range slices.Backward(a.layers) {
+
+		if r := a.doHandleInputWidget(typ, a.root, layer, false); r.IsHandled() {
 			return r
 		}
 	}
 	return HandleInputResult{}
 }
 
-func (a *app) doHandleInputWidget(typ handleInputType, widget Widget, layerToHandle int64, ancestorInputReceptive bool) HandleInputResult {
+func (a *app) doHandleInputWidget(typ handleInputType, widget Widget, layerToHandle int64, hasFocusedAncestor bool) HandleInputResult {
 	widgetState := widget.widgetState()
 	if widgetState.isPassthrough() {
 		return HandleInputResult{}
@@ -814,15 +825,15 @@ func (a *app) doHandleInputWidget(typ handleInputType, widget Widget, layerToHan
 		return HandleInputResult{}
 	}
 
-	prunedForButtonInput := typ == handleInputTypeButton && !ancestorInputReceptive && !a.context.IsFocusedOrHasFocusedChild(widget) && !widgetState.buttonInputReceptive
+	prunedForButtonInput := typ == handleInputTypeButton && !hasFocusedAncestor && !a.context.IsFocusedOrHasFocusedDescendant(widget) && !widgetState.buttonInputReceptive
 
 	// Even if this widget is pruned for button input, traverse children if a descendant is receptive.
-	if !prunedForButtonInput || widgetState.buttonInputReceptiveOrHasReceptiveChild {
+	if !prunedForButtonInput || widgetState.buttonInputReceptiveOrHasReceptiveDescendant {
 		// Iterate the children in the reverse order of rendering.
 		focused := a.context.IsFocused(widget)
-		for i := len(widgetState.children) - 1; i >= 0; i-- {
-			child := widgetState.children[i]
-			if r := a.doHandleInputWidget(typ, child, layerToHandle, ancestorInputReceptive || focused || widgetState.buttonInputReceptive); r.IsHandled() {
+		for _, child := range slices.Backward(widgetState.children) {
+
+			if r := a.doHandleInputWidget(typ, child, layerToHandle, hasFocusedAncestor || focused); r.IsHandled() {
 				return r
 			}
 		}
@@ -905,14 +916,14 @@ func (a *app) requestRedrawIfTreeChanged() {
 		widgetState := widget.widgetState()
 		// If the children and/or children's bounds are changed, request redraw.
 		if !widgetState.prev.equals(&a.context, widgetState.children) {
-			a.requestRedraw(a.context.visibleBounds(widgetState), requestRedrawReasonLayout, nil)
+			a.enqueueRedrawRegion(a.context.visibleBounds(widgetState), redrawReasonsOf(requestRedrawReasonTreeChanged), nil)
 
 			widgetState.prev.requestRedraw(a)
 
 			// If the widget is a clipping widget, all the children are included in the visible bounds.
 			if !widgetState.clipChildren {
 				for _, child := range widgetState.children {
-					a.requestRedraw(a.context.visibleBounds(child.widgetState()), requestRedrawReasonLayout, nil)
+					a.enqueueRedrawRegion(a.context.visibleBounds(child.widgetState()), redrawReasonsOf(requestRedrawReasonTreeChanged), nil)
 				}
 			}
 		}
@@ -930,6 +941,9 @@ func (a *app) drawWidget(screen *ebiten.Image) {
 	if dst.Bounds() != a.regionsToDraw {
 		dst = screen.RecyclableSubImage(a.regionsToDraw)
 	}
+	// Clear the redraw region so pixels no widget overdraws don't keep stale contents
+	// from the previous frame.
+	dst.Clear()
 	for _, layer := range a.layers {
 		a.doDrawWidget(dst, a.root, layer)
 	}
@@ -997,7 +1011,7 @@ func (a *app) doDrawWidget(dst *ebiten.Image, widget Widget, layerToRender int64
 }
 
 func (a *app) drawDebugIfNeeded(screen *ebiten.Image) {
-	if !theDebugMode.showRenderingRegions {
+	if !debugmode.ShowRenderingRegions() {
 		return
 	}
 
@@ -1023,6 +1037,21 @@ func (a *app) drawDebugIfNeeded(screen *ebiten.Image) {
 }
 
 func (a *app) isWidgetHitAtCursor(widget Widget) bool {
+	return a.isWidgetHit(widget, a.maybeHitWidgets)
+}
+
+func (a *app) isWidgetHitAt(widget Widget, point image.Point) bool {
+	defer func() {
+		a.tmpHitWidgets = slices.Delete(a.tmpHitWidgets, 0, len(a.tmpHitWidgets))
+	}()
+	a.tmpHitWidgets = a.appendWidgetsAt(a.tmpHitWidgets, point, a.root, true)
+	slices.SortStableFunc(a.tmpHitWidgets, func(a, b widgetAndLayer) int {
+		return cmp.Compare(b.layer, a.layer)
+	})
+	return a.isWidgetHit(widget, a.tmpHitWidgets)
+}
+
+func (a *app) isWidgetHit(widget Widget, hitWidgets []widgetAndLayer) bool {
 	widgetState := widget.widgetState()
 	if !widgetState.isInTree(a.buildCount) {
 		return false
@@ -1037,7 +1066,7 @@ func (a *app) isWidgetHitAtCursor(widget Widget) bool {
 
 	// hitWidgets are ordered by descending layer values.
 	// Always use a fixed set hitWidgets, as the tree might be dynamically changed during buildWidgets.
-	for _, wl := range a.maybeHitWidgets {
+	for _, wl := range hitWidgets {
 		if wl.widget.widgetState() == widgetState {
 			return true
 		}
@@ -1081,8 +1110,8 @@ func (a *app) appendWidgetsAt(widgets []widgetAndLayer, point image.Point, widge
 	}
 
 	children := widgetState.children
-	for i := len(children) - 1; i >= 0; i-- {
-		child := children[i]
+	for _, child := range slices.Backward(children) {
+
 		widgets = a.appendWidgetsAt(widgets, point, child, childrenParentHit)
 	}
 
@@ -1095,4 +1124,50 @@ func (a *app) appendWidgetsAt(widgets []widgetAndLayer, point image.Point, widge
 		layer:  widgetState.actualLayer(),
 	})
 	return widgets
+}
+
+// RequestRebuild requests a rebuild of the entire widget tree on the next frame.
+// A rebuild re-runs [Widget.Build] across the tree but does not by itself repaint anything;
+// to refresh a widget's pixels, call [RequestRedraw].
+func RequestRebuild() {
+	if debugmode.ShowBuildLogs() {
+		if _, file, line, ok := runtime.Caller(1); ok {
+			slog.Info("rebuild requested", "at", fmt.Sprintf("%s:%d", file, line))
+		}
+	}
+	theApp.requestRebuild()
+}
+
+// requestRebuild rebuilds the whole tree without seeding any redraw; the repaint, if any,
+// comes from a state-key change, a tree diff, or an explicit [RequestRedraw].
+func (a *app) requestRebuild() {
+	a.treeRebuildRequested = true
+}
+
+// requestRebuildAndRedrawScreen handles a global change (color mode, device scale, focus,
+// screen size): it rebuilds the whole tree and redraws the whole screen.
+func (a *app) requestRebuildAndRedrawScreen(redrawReason requestRedrawReason) {
+	// A global-change redrawReason routes the whole-screen region into
+	// rebuildAndRedrawRequestedRegions, whose non-emptiness forces a tree rebuild
+	// in settleRebuildAndRedrawState. Setting treeRebuildRequested here would be
+	// redundant.
+	a.enqueueRedrawRegion(a.bounds(), redrawReasonsOf(redrawReason), nil)
+}
+
+// RequestRedraw requests to redraw the given widget.
+// RequestRedraw causes Draw invocations without rebuilding the widget tree.
+// If the tree, content, or layout changed, call [RequestRebuild] as well.
+func RequestRedraw(widget Widget) {
+	widgetState := widget.widgetState()
+	if debugmode.ShowRenderingRegions() {
+		if _, file, line, ok := runtime.Caller(1); ok {
+			widgetState.redrawRequestedAt = fmt.Sprintf("%s:%d", file, line)
+		}
+	}
+	theApp.requestRedraw(widgetState, requestRedrawReasonExplicitRequest)
+}
+
+func (a *app) requestRedraw(widgetState *widgetState, reason requestRedrawReason) {
+	widgetState.redrawReasons.add(reason)
+	a.hasDirtyWidgets = true
 }

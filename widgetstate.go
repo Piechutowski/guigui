@@ -5,14 +5,12 @@ package guigui
 
 import (
 	"errors"
-	"fmt"
 	"image"
 	"reflect"
-	"runtime"
 	"slices"
+	"sync/atomic"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/zeebo/xxh3"
 )
 
 type bounds3D struct {
@@ -104,14 +102,21 @@ func (w *widgetsAndBounds) commitCurrent() {
 
 func (w *widgetsAndBounds) requestRedraw(app *app) {
 	for _, wb := range w.bounds3Ds {
-		app.requestRedraw(wb.bounds3D.visibleBounds, requestRedrawReasonLayout, nil)
-		requestRedraw(wb.widgetState)
+		// bounds3Ds holds the previous frame's snapshot. Repaint the snapshot's bounds to erase
+		// the subtree's old footprint, then mark the live widgetState to paint its current one.
+		app.enqueueRedrawRegion(wb.bounds3D.visibleBounds, redrawReasonsOf(requestRedrawReasonTreeChanged), nil)
+		app.requestRedraw(wb.widgetState, requestRedrawReasonTreeChanged)
 	}
 }
+
+var theNextWidgetStateID atomic.Uint64
 
 type widgetState struct {
 	root    bool
 	builtAt int64
+
+	// id is a unique identifier assigned lazily on first use.
+	id uint64
 
 	bounds image.Rectangle
 
@@ -146,19 +151,19 @@ type widgetState struct {
 	passthroughCache      bool
 	passthroughCacheValid bool
 
-	focusedOrHasFocusedChild                bool
-	buttonInputReceptiveOrHasReceptiveChild bool
+	focusedOrHasFocusedDescendant                bool
+	buttonInputReceptiveOrHasReceptiveDescendant bool
 
 	offscreen *ebiten.Image
 
-	rebuildRequested      bool
-	rebuildRequestedAt    string
-	redrawReasonOnRebuild requestRedrawReason
+	// redrawReasons is the set of reasons this widget must be redrawn on the next tick.
+	// The empty set (the zero value) means the widget is clean.
+	redrawReasons requestRedrawReasons
 
-	capturedStateKey         xxh3.Uint128
+	capturedStateKey         uint64
 	capturedInternalStateKey widgetInternalStateKey
 
-	redrawRequested   bool
+	// redrawRequestedAt records the call site of the last RequestRedraw, for debug logging only.
 	redrawRequestedAt string
 
 	hasVisibleBoundsCache bool
@@ -203,6 +208,15 @@ func (w *widgetState) internalStateKey() widgetInternalStateKey {
 		layer:                w.layer,
 		transparency:         w.transparency,
 	}
+}
+
+// identifier returns a process-unique identifier for the widgetState,
+// assigning one on first use. The result is never 0.
+func (w *widgetState) identifier() uint64 {
+	if w.id == 0 {
+		w.id = theNextWidgetStateID.Add(1)
+	}
+	return w.id
 }
 
 func (w *widgetState) isInTree(now int64) bool {
@@ -322,46 +336,6 @@ func traverseWidget(widget Widget, f func(widget Widget) error) error {
 	return nil
 }
 
-// RequestRebuild requests to rebuild the entire widget tree.
-// The widget argument is used only for logging purposes; the entire tree is rebuilt regardless of which widget is passed.
-func RequestRebuild(widget Widget) {
-	theApp.requestRebuild(widget.widgetState(), requestRedrawReasonRebuildWidget)
-}
-
-func (a *app) requestRebuild(widgetState *widgetState, redrawReason requestRedrawReason) {
-	if !widgetState.isInTree(a.buildCount) {
-		// requestRebuild can be called with a widget that is not in the tree.
-		// For example, a popup widget that is not added yet can invoke this when opening it.
-		// As the special case, rebuild the root widget.
-		widgetState = a.root.widgetState()
-	}
-	widgetState.rebuildRequested = true
-	widgetState.redrawReasonOnRebuild = redrawReason
-	a.hasDirtyWidgets = true
-	if theDebugMode.showRenderingRegions {
-		if _, file, line, ok := runtime.Caller(2); ok {
-			widgetState.rebuildRequestedAt = fmt.Sprintf("%s:%d", file, line)
-		}
-	}
-}
-
-// RequestRedraw requests to redraw the given widget.
-// RequestRedraw causes Draw invocations, but this might not be enough to reflect the latest state.
-// If unsure, use [RequestRebuild] instead.
-func RequestRedraw(widget Widget) {
-	requestRedraw(widget.widgetState())
-}
-
-func requestRedraw(widgetState *widgetState) {
-	widgetState.redrawRequested = true
-	theApp.hasDirtyWidgets = true
-	if theDebugMode.showRenderingRegions {
-		if _, file, line, ok := runtime.Caller(2); ok {
-			widgetState.redrawRequestedAt = fmt.Sprintf("%s:%d", file, line)
-		}
-	}
-}
-
 // SetEventHandler registers an event handler for the given event key on the widget.
 // At most one handler can be registered per event key on a widget.
 // If a handler is already registered for the same key, it is replaced.
@@ -389,27 +363,49 @@ func DispatchEvent(widget Widget, eventKey EventKey, args ...any) ([]any, bool) 
 		if h.key != eventKey {
 			continue
 		}
-		f := reflect.ValueOf(h.handler)
-		widgetState.tmpArgs = slices.Delete(widgetState.tmpArgs, 0, len(widgetState.tmpArgs))
-		widgetState.tmpArgs = append(widgetState.tmpArgs, reflect.ValueOf(&theApp.context))
-		for _, arg := range args {
-			widgetState.tmpArgs = append(widgetState.tmpArgs, reflect.ValueOf(arg))
+		argValues := make([]reflect.Value, len(args))
+		for i, a := range args {
+			argValues[i] = reflect.ValueOf(a)
 		}
-		results := f.Call(widgetState.tmpArgs)
-		widgetState.tmpArgs = slices.Delete(widgetState.tmpArgs, 0, len(widgetState.tmpArgs))
-		widgetState.eventDispatched = true
-		theApp.hasDirtyWidgets = true
-		RequestRebuild(widget)
-		if len(results) == 0 {
-			return nil, true
-		}
-		ret := make([]any, len(results))
-		for i, r := range results {
-			ret[i] = r.Interface()
-		}
-		return ret, true
+		return invokeEventHandler(widgetState, h.handler, argValues), true
 	}
 	return nil, false
+}
+
+// DispatchEventLazy is like [DispatchEvent] but defers argument construction.
+// argsFunc must be a func with no parameters whose return values become the
+// handler arguments (after the *Context). It is invoked only when a handler is
+// registered for eventKey, so callers can skip expensive work (such as
+// materializing a large string) when no listener is attached.
+func DispatchEventLazy(widget Widget, eventKey EventKey, argsFunc any) ([]any, bool) {
+	widgetState := widget.widgetState()
+	for _, h := range widgetState.eventHandlers {
+		if h.key != eventKey {
+			continue
+		}
+		args := reflect.ValueOf(argsFunc).Call(nil)
+		return invokeEventHandler(widgetState, h.handler, args), true
+	}
+	return nil, false
+}
+
+func invokeEventHandler(widgetState *widgetState, handler any, args []reflect.Value) []any {
+	f := reflect.ValueOf(handler)
+	widgetState.tmpArgs = slices.Delete(widgetState.tmpArgs, 0, len(widgetState.tmpArgs))
+	widgetState.tmpArgs = append(widgetState.tmpArgs, reflect.ValueOf(&theApp.context))
+	widgetState.tmpArgs = append(widgetState.tmpArgs, args...)
+	results := f.Call(widgetState.tmpArgs)
+	widgetState.tmpArgs = slices.Delete(widgetState.tmpArgs, 0, len(widgetState.tmpArgs))
+	widgetState.eventDispatched = true
+	theApp.hasDirtyWidgets = true
+	if len(results) == 0 {
+		return nil
+	}
+	ret := make([]any, len(results))
+	for i, r := range results {
+		ret[i] = r.Interface()
+	}
+	return ret
 }
 
 var widgetEventFocusChanged EventKey = GenerateEventKey()

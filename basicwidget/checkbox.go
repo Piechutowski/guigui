@@ -11,7 +11,6 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
@@ -37,7 +36,7 @@ func (c *Checkbox) Value() bool {
 	return c.value
 }
 
-func (c *Checkbox) WriteStateKey(w *guigui.StateKeyWriter) {
+func (c *Checkbox) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteBool(c.value)
 }
 
@@ -143,35 +142,18 @@ func (c *Checkbox) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBoun
 	cm := context.ColorMode()
 	r := UnitSize(context) / 8
 
-	var backgroundColor color.Color
-	if context.IsEnabled(c) {
-		if c.value {
-			if c.isActive(context, widgetBounds) {
-				backgroundColor = draw.Color2(cm, draw.SemanticColorAccent, 0.45, 0.45)
-			} else {
-				backgroundColor = draw.Color(cm, draw.SemanticColorAccent, 0.5)
-			}
-		} else {
-			if c.isActive(context, widgetBounds) {
-				backgroundColor = basicwidgetdraw.ControlSecondaryColor(cm, true)
-			} else {
-				backgroundColor = basicwidgetdraw.ControlColor(cm, true)
-			}
-		}
-	} else {
-		backgroundColor = basicwidgetdraw.ControlColor(cm, false)
-	}
-	basicwidgetdraw.DrawRoundedRect(context, dst, bounds, backgroundColor, r)
+	backgroundColor := draw.CheckableControlBackgroundColor(cm, c.value, c.isActive(context, widgetBounds), context.IsEnabled(c))
+	draw.DrawRoundedRect(context, dst, bounds, backgroundColor, r)
 
 	// Border
 	strokeWidth := float32(1 * context.Scale())
 	var borderClr1, borderClr2 color.Color
 	if c.value && context.IsEnabled(c) {
-		borderClr1, borderClr2 = basicwidgetdraw.BorderAccentSecondaryColors(cm, basicwidgetdraw.RoundedRectBorderTypeInset)
+		borderClr1, borderClr2 = draw.BorderAccentSecondaryColors(cm, draw.RoundedRectBorderTypeInset)
 	} else {
-		borderClr1, borderClr2 = basicwidgetdraw.BorderColors(cm, basicwidgetdraw.RoundedRectBorderTypeInset)
+		borderClr1, borderClr2 = draw.BorderColors(cm, draw.RoundedRectBorderTypeInset)
 	}
-	basicwidgetdraw.DrawRoundedRectBorder(context, dst, bounds, borderClr1, borderClr2, r, strokeWidth, basicwidgetdraw.RoundedRectBorderTypeInset)
+	draw.DrawRoundedRectBorder(context, dst, bounds, borderClr1, borderClr2, r, strokeWidth, draw.RoundedRectBorderTypeInset)
 }
 
 func (c *Checkbox) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {

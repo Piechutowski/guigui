@@ -24,9 +24,9 @@ type Expander struct {
 	headerWidget  guigui.Widget
 	contentWidget guigui.Widget
 
-	expanded     bool
-	onceRendered bool
-	count        int
+	expanded bool
+	onceDraw bool
+	count    int
 
 	layoutItems []guigui.LinearLayoutItem
 	onDown      func(context *guigui.Context)
@@ -50,7 +50,7 @@ func expandCollapseMaxCount() int {
 	return ebiten.TPS() / 20
 }
 
-func (e *Expander) WriteStateKey(w *guigui.StateKeyWriter) {
+func (e *Expander) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteBool(e.expanded)
 	w.WriteInt(e.count)
 	w.WriteWidget(e.headerWidget)
@@ -63,7 +63,7 @@ func (e *Expander) SetExpanded(expanded bool) {
 	}
 	e.expanded = expanded
 	e.header.setExpanded(e.expanded)
-	if e.onceRendered {
+	if e.onceDraw {
 		e.count = expandCollapseMaxCount() - e.count
 	}
 	guigui.DispatchEvent(e, expanderEventExpansionChanged, e.expanded)
@@ -150,13 +150,12 @@ func (e *Expander) Measure(context *guigui.Context, constraints guigui.Constrain
 func (e *Expander) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
 	if e.count > 0 {
 		e.count--
-		guigui.RequestRedraw(e)
 	}
 	return nil
 }
 
 func (e *Expander) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
-	e.onceRendered = true
+	e.onceDraw = true
 }
 
 type expanderHeader struct {
@@ -176,7 +175,7 @@ func (e *expanderHeader) setOnDown(callback func(context *guigui.Context)) {
 	guigui.SetEventHandler(e, expanderHeaderEventDown, callback)
 }
 
-func (e *expanderHeader) WriteStateKey(w *guigui.StateKeyWriter) {
+func (e *expanderHeader) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteBool(e.expanded)
 	w.WriteWidget(e.widget)
 }

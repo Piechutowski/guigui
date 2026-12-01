@@ -85,18 +85,19 @@ func (t *Tables) Build(context *guigui.Context, adder *guigui.ChildAdder) error 
 		}
 
 		t.tableRows[i].Cells[0].Text = strconv.Itoa(item.ID)
-		t.tableRows[i].Cells[0].TextHorizontalAlign = basicwidget.HorizontalAlignRight
-		t.tableRows[i].Cells[0].TextTabular = true
+		t.tableRows[i].Cells[0].TextStyle.HorizontalAlign = basicwidget.HorizontalAlignRight
+		t.tableRows[i].Cells[0].TextStyle.Style.SetTabular(true)
 
 		t.tableRows[i].Cells[1].Text = item.Name
+		t.tableRows[i].Cells[1].TextStyle.WrapMode = basicwidget.WrapModeNormal
 
 		t.tableRows[i].Cells[2].Text = strconv.Itoa(item.Amount)
-		t.tableRows[i].Cells[2].TextHorizontalAlign = basicwidget.HorizontalAlignRight
-		t.tableRows[i].Cells[2].TextTabular = true
+		t.tableRows[i].Cells[2].TextStyle.HorizontalAlign = basicwidget.HorizontalAlignRight
+		t.tableRows[i].Cells[2].TextStyle.Style.SetTabular(true)
 
 		t.tableRows[i].Cells[3].Text = fmt.Sprintf("%d.%02d", item.Cost/100, item.Cost%100)
-		t.tableRows[i].Cells[3].TextHorizontalAlign = basicwidget.HorizontalAlignRight
-		t.tableRows[i].Cells[3].TextTabular = true
+		t.tableRows[i].Cells[3].TextStyle.HorizontalAlign = basicwidget.HorizontalAlignRight
+		t.tableRows[i].Cells[3].TextStyle.Style.SetTabular(true)
 	}
 	t.table.SetItems(t.tableRows)
 	if model.Tables().IsFooterVisible() {
@@ -150,10 +151,7 @@ func (t *Tables) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBoun
 	t.layoutItems = append(t.layoutItems,
 		guigui.LinearLayoutItem{
 			Widget: &t.table,
-			Size:   guigui.FixedSize(12 * u),
-		},
-		guigui.LinearLayoutItem{
-			Size: guigui.FlexibleSize(1),
+			Size:   guigui.FlexibleSize(1),
 		},
 		guigui.LinearLayoutItem{
 			Widget: &t.configForm,
@@ -162,6 +160,7 @@ func (t *Tables) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBoun
 	(guigui.LinearLayout{
 		Direction: guigui.LayoutDirectionVertical,
 		Items:     t.layoutItems,
+		Gap:       u / 2,
 		Padding: guigui.Padding{
 			Start:  u / 2,
 			Top:    u / 2,

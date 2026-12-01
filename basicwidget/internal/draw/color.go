@@ -31,58 +31,61 @@ var (
 )
 
 var (
-	white = iro.ColorFromOKLch(1, 0, 0, 1)
-	black = iro.ColorFromOKLch(0.2, 0, 0, 1)
-	gray  = iro.ColorFromOKLch(0.6, 0, 0, 1)
+	white = iro.ColorFromOklch(1, 0, 0, 1)
+	black = iro.ColorFromOklch(0.2, 0, 0, 1)
+	gray  = iro.ColorFromOklch(0.6, 0, 0, 1)
 )
 
-type SemanticColor int
-
-const (
-	SemanticColorBase SemanticColor = iota
-	SemanticColorAccent
-	SemanticColorInfo
-	SemanticColorSuccess
-	SemanticColorWarning
-	SemanticColorDanger
+var (
+	accentTintColor  = blue.SRGBColor()
+	infoTintColor    = blue.SRGBColor()
+	successTintColor = green.SRGBColor()
+	warningTintColor = orange.SRGBColor()
+	dangerTintColor  = red.SRGBColor()
 )
 
-func Color(colorMode ebiten.ColorMode, semanticColor SemanticColor, lightnessInLightMode float64) color.Color {
-	return Color2(colorMode, semanticColor, lightnessInLightMode, 1-lightnessInLightMode)
+// AccentTintColor returns the tint marking the primary action of the theme.
+func AccentTintColor() color.Color {
+	return accentTintColor
 }
 
-func Color2(colorMode ebiten.ColorMode, semanticColor SemanticColor, lightnessInLightMode, lightnessInDarkMode float64) color.Color {
-	var base iro.Color
-	switch semanticColor {
-	case SemanticColorBase:
-		base = gray
-	case SemanticColorAccent:
-		base = blue
-	case SemanticColorInfo:
-		base = blue
-	case SemanticColorSuccess:
-		base = green
-	case SemanticColorWarning:
-		base = orange
-	case SemanticColorDanger:
-		base = red
-	default:
-		panic(fmt.Sprintf("draw: invalid color type: %d", semanticColor))
-	}
+// InfoTintColor returns the tint marking neutral information.
+func InfoTintColor() color.Color {
+	return infoTintColor
+}
+
+// SuccessTintColor returns the tint marking a successful result.
+func SuccessTintColor() color.Color {
+	return successTintColor
+}
+
+// WarningTintColor returns the tint marking a condition that needs attention.
+func WarningTintColor() color.Color {
+	return warningTintColor
+}
+
+// DangerTintColor returns the tint marking a destructive action or an error.
+func DangerTintColor() color.Color {
+	return dangerTintColor
+}
+
+// tintColor derives a color from tint at the given lightness for each color
+// mode. lightnessInLightMode and lightnessInDarkMode are in the range [0, 1].
+func tintColor(colorMode ebiten.ColorMode, tint iro.Color, lightnessInLightMode, lightnessInDarkMode float64) color.Color {
 	switch colorMode {
 	case ebiten.ColorModeLight:
-		return getColor(base, lightnessInLightMode, black, white)
+		return getColor(tint, lightnessInLightMode, black, white)
 	case ebiten.ColorModeDark:
-		return getColor(base, lightnessInDarkMode, black, white)
+		return getColor(tint, lightnessInDarkMode, black, white)
 	default:
 		panic(fmt.Sprintf("draw: invalid color mode: %d", colorMode))
 	}
 }
 
 func getColor(base iro.Color, lightness float64, black, white iro.Color) color.Color {
-	c0l, _, _, _ := black.OKLch()
-	c1l, _, _, _ := white.OKLch()
-	l, _, _, _ := base.OKLch()
+	c0l, _, _, _ := black.Oklch()
+	c1l, _, _, _ := white.Oklch()
+	l, _, _, _ := base.Oklch()
 	l = max(min(l, c1l), c0l)
 	l2 := c0l*(1-lightness) + c1l*lightness
 	if l2 < l {
@@ -104,10 +107,10 @@ func mixColors(clr0, clr1 iro.Color, rate float64) color.Color {
 	if rate == 1 {
 		return clr1.SRGBColor()
 	}
-	l0, a0, b0, alpha0 := clr0.OKLab()
-	l1, a1, b1, alpha1 := clr1.OKLab()
+	l0, a0, b0, alpha0 := clr0.Oklab()
+	l1, a1, b1, alpha1 := clr1.Oklab()
 
-	return iro.ColorFromOKLab(
+	return iro.ColorFromOklab(
 		l0*(1-rate)+l1*rate,
 		a0*(1-rate)+a1*rate,
 		b0*(1-rate)+b1*rate,

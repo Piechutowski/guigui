@@ -15,7 +15,6 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
@@ -36,6 +35,37 @@ const (
 	ListStyleMenu
 )
 
+// ListItemHighlightStyle represents which item a list draws its highlight on.
+type ListItemHighlightStyle int
+
+const (
+	// ListItemHighlightStyleSelection highlights the selected item; arrow keys move the selection.
+	ListItemHighlightStyleSelection ListItemHighlightStyle = iota
+	// ListItemHighlightStyleHover highlights the hovered item; arrow keys move a transient highlight committed by Enter.
+	ListItemHighlightStyleHover
+)
+
+// ListBackgroundStyle represents the background fill drawn behind a list's items.
+type ListBackgroundStyle int
+
+const (
+	// ListBackgroundStyleContent fills the background with the content background color.
+	ListBackgroundStyleContent ListBackgroundStyle = iota
+	// ListBackgroundStyleMenu fills the background with the menu background color.
+	ListBackgroundStyleMenu
+	// ListBackgroundStyleNone draws no background fill.
+	ListBackgroundStyleNone
+)
+
+// listVerticalAdjust is the sub-pixel vertical nudge applied to a list's item bounds.
+type listVerticalAdjust int
+
+const (
+	listVerticalAdjustInset listVerticalAdjust = iota
+	listVerticalAdjustNone
+	listVerticalAdjustOutset
+)
+
 // ListItemColorType represents the color state of a list item.
 type ListItemColorType int
 
@@ -45,17 +75,18 @@ const (
 	ListItemColorTypeSelectedInUnfocusedList
 	ListItemColorTypeItemDisabled
 	ListItemColorTypeListDisabled
+	ListItemColorTypeHovered
 )
 
 // TextColor returns the text color for the given color type.
 func (t ListItemColorType) TextColor(context *guigui.Context) color.Color {
 	switch t {
 	case ListItemColorTypeHighlighted:
-		return draw.Color2(context.ColorMode(), draw.SemanticColorBase, 1, 1)
+		return draw.ItemHighlightedTextColor(context.ColorMode())
 	case ListItemColorTypeItemDisabled, ListItemColorTypeListDisabled:
-		return basicwidgetdraw.TextColor(context.ColorMode(), false)
+		return draw.TextColor(context.ColorMode(), false)
 	default:
-		return basicwidgetdraw.TextColor(context.ColorMode(), true)
+		return draw.TextColor(context.ColorMode(), true)
 	}
 }
 
@@ -64,11 +95,13 @@ func (t ListItemColorType) TextColor(context *guigui.Context) color.Color {
 func (t ListItemColorType) BackgroundColor(context *guigui.Context) color.Color {
 	switch t {
 	case ListItemColorTypeHighlighted:
-		return draw.Color2(context.ColorMode(), draw.SemanticColorAccent, 0.6, 0.475)
+		return draw.ItemHighlightedBackgroundColor(context.ColorMode())
 	case ListItemColorTypeListDisabled:
-		return draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.8, 0.35)
+		return draw.ItemSelectedDisabledBackgroundColor(context.ColorMode())
 	case ListItemColorTypeSelectedInUnfocusedList:
-		return draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.85, 0.475)
+		return draw.ItemSelectedUnfocusedBackgroundColor(context.ColorMode())
+	case ListItemColorTypeHovered:
+		return draw.ItemHoveredBackgroundColor(context.ColorMode())
 	default:
 		return nil
 	}
@@ -84,7 +117,7 @@ var (
 
 type ListItem[T comparable] struct {
 	Text         string
-	TextColor    color.Color
+	TextStyle    ItemTextStyle
 	Header       bool
 	Content      guigui.Widget
 	KeyText      string
@@ -96,6 +129,7 @@ type ListItem[T comparable] struct {
 	IndentLevel  int
 	Padding      guigui.Padding
 	Collapsed    bool
+	Checked      bool
 }
 
 func (l *ListItem[T]) selectable() bool {
@@ -105,7 +139,7 @@ func (l *ListItem[T]) selectable() bool {
 // writeStateKey writes the item's state into w.
 func (l *ListItem[T]) writeStateKey(w *guigui.StateKeyWriter) {
 	w.WriteString(l.Text)
-	writeColor(w, l.TextColor)
+	l.TextStyle.writeStateKey(w)
 	w.WriteBool(l.Header)
 	w.WriteWidget(l.Content)
 	w.WriteString(l.KeyText)
@@ -116,9 +150,28 @@ func (l *ListItem[T]) writeStateKey(w *guigui.StateKeyWriter) {
 	w.WriteInt(l.IndentLevel)
 	writePadding(w, l.Padding)
 	w.WriteBool(l.Collapsed)
+	w.WriteBool(l.Checked)
 
 	// Value is not written because it's opaque and only used for
 	// identifying the item, so it does not affect the widget state.
+}
+
+// equals reports whether l and other have the same content.
+func (l *ListItem[T]) equals(other *ListItem[T]) bool {
+	return l.Text == other.Text &&
+		l.TextStyle.equals(&other.TextStyle) &&
+		l.Header == other.Header &&
+		l.Content == other.Content &&
+		l.KeyText == other.KeyText &&
+		l.Unselectable == other.Unselectable &&
+		l.Border == other.Border &&
+		l.Disabled == other.Disabled &&
+		l.Movable == other.Movable &&
+		l.Value == other.Value &&
+		l.IndentLevel == other.IndentLevel &&
+		l.Padding == other.Padding &&
+		l.Collapsed == other.Collapsed &&
+		l.Checked == other.Checked
 }
 
 type List[T comparable] struct {
@@ -126,14 +179,38 @@ type List[T comparable] struct {
 
 	abstractListItems []abstractListItem[T]
 	listItemWidgets   guigui.WidgetSlice[*listItemWidget[T]]
-	background1       listBackground1[T]
 	content           listContent[T]
-	panel             listPanel[T]
-	frame             listFrame
+	inner             roundedCornerWidget[*listInner[T]]
 
 	listItemHeightPlus1 int
-	headerHeight        int
-	footerHeight        int
+}
+
+type listInner[T comparable] struct {
+	guigui.DefaultWidget
+
+	background1 listBackground1[T]
+	panel       virtualScrollPanel
+	frame       listFrame
+
+	headerHeight int
+	footerHeight int
+}
+
+func (l *listInner[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
+	adder.AddWidget(&l.background1)
+	adder.AddWidget(&l.panel)
+	adder.AddWidget(&l.frame)
+	return nil
+}
+
+func (l *listInner[T]) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds, layouter *guigui.ChildLayouter) {
+	bounds := widgetBounds.Bounds()
+	bounds.Min.Y += l.headerHeight
+	bounds.Max.Y -= l.footerHeight
+
+	layouter.LayoutWidget(&l.background1, widgetBounds.Bounds())
+	layouter.LayoutWidget(&l.panel, bounds)
+	layouter.LayoutWidget(&l.frame, widgetBounds.Bounds())
 }
 
 func (l *List[T]) SetBackground(widget guigui.Widget) {
@@ -154,10 +231,11 @@ func (l *List[T]) SetMultiSelection(multi bool) {
 	l.content.abstractList.SetMultiSelection(multi)
 }
 
-func (l *List[T]) WriteStateKey(w *guigui.StateKeyWriter) {
+func (l *List[T]) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
+	inner := l.inner.Widget()
 	w.WriteInt64(int64(l.listItemHeightPlus1))
-	w.WriteInt64(int64(l.headerHeight))
-	w.WriteInt64(int64(l.footerHeight))
+	w.WriteInt64(int64(inner.headerHeight))
+	w.WriteInt64(int64(inner.footerHeight))
 }
 
 func (l *List[T]) SetItemHeight(height int) {
@@ -184,24 +262,34 @@ func (l *List[T]) OnItemExpanderToggled(f func(context *guigui.Context, index in
 	l.content.OnItemExpanderToggled(f)
 }
 
-func (l *List[T]) SetCheckmarkIndex(index int) {
-	l.content.SetCheckmarkIndex(index)
+// SetReservesCheckmarkSpace sets whether the list reserves space for the
+// checkmark column even when no item is currently checked. This keeps item
+// widths and positions stable across check-state changes.
+//
+// Items can independently toggle [ListItem.Checked] to render a checkmark.
+// The column is automatically reserved when at least one item is checked, so
+// this setter is only needed when no items are currently checked but might be
+// in the future.
+func (l *List[T]) SetReservesCheckmarkSpace(reserves bool) {
+	l.content.SetReservesCheckmarkSpace(reserves)
 }
 
 func (l *List[T]) SetHeaderHeight(height int) {
-	if l.headerHeight == height {
+	inner := l.inner.Widget()
+	if inner.headerHeight == height {
 		return
 	}
-	l.headerHeight = height
-	l.frame.SetHeaderHeight(height)
+	inner.headerHeight = height
+	inner.frame.SetHeaderHeight(height)
 }
 
 func (l *List[T]) SetFooterHeight(height int) {
-	if l.footerHeight == height {
+	inner := l.inner.Widget()
+	if inner.footerHeight == height {
 		return
 	}
-	l.footerHeight = height
-	l.frame.SetFooterHeight(height)
+	inner.footerHeight = height
+	inner.frame.SetFooterHeight(height)
 }
 
 func (l *List[T]) ItemBounds(index int) image.Rectangle {
@@ -234,30 +322,29 @@ func (l *List[T]) IsItemInViewport(index int) bool {
 }
 
 func (l *List[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
-	adder.AddWidget(&l.background1)
-	adder.AddWidget(&l.panel)
-	adder.AddWidget(&l.frame)
+	inner := l.inner.Widget()
 
-	l.background1.setListContent(&l.content)
-	l.content.listPanel = &l.panel
-	l.panel.setContent(&l.content)
+	adder.AddWidget(&l.inner)
 
+	inner.background1.setListContent(&l.content)
+	l.content.listPanel = &inner.panel
+	inner.panel.setContent(&l.content)
+
+	// A list without a rounded background has no rounded shape to clip its
+	// contents to.
+	l.inner.SetCornderRouneded(!l.content.cornerRoundingDisabled)
+
+	selectedIndex := l.SelectedItemIndex()
 	for i := range l.listItemWidgets.Len() {
-		item := l.listItemWidgets.At(i)
-		item.text.SetBold(item.item.Header || l.content.Style() == ListStyleSidebar && l.SelectedItemIndex() == i)
+		l.listItemWidgets.At(i).setSelected(selectedIndex == i)
 	}
 
 	return nil
 }
 
 func (l *List[T]) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds, layouter *guigui.ChildLayouter) {
-	bounds := widgetBounds.Bounds()
-	bounds.Min.Y += l.headerHeight
-	bounds.Max.Y -= l.footerHeight
-
-	layouter.LayoutWidget(&l.background1, widgetBounds.Bounds())
-	layouter.LayoutWidget(&l.panel, bounds)
-	layouter.LayoutWidget(&l.frame, widgetBounds.Bounds())
+	layouter.LayoutWidget(&l.inner, widgetBounds.Bounds())
+	l.inner.SetRenderingBounds(widgetBounds.Bounds())
 }
 
 func (l *List[T]) SelectedItemCount() int {
@@ -307,7 +394,7 @@ func (l *List[T]) SetItems(items []ListItem[T]) {
 	for i, item := range items {
 		l.listItemWidgets.At(i).setListItem(item)
 		l.listItemWidgets.At(i).setHeight(l.listItemHeightPlus1 - 1)
-		l.listItemWidgets.At(i).setStyle(l.content.Style())
+		l.listItemWidgets.At(i).setBoldSelected(l.content.boldSelected)
 		l.abstractListItems[i].Content = l.listItemWidgets.At(i)
 		l.abstractListItems[i].Unselectable = !item.selectable()
 		l.abstractListItems[i].Movable = item.Movable
@@ -315,6 +402,7 @@ func (l *List[T]) SetItems(items []ListItem[T]) {
 		l.abstractListItems[i].IndentLevel = item.IndentLevel
 		l.abstractListItems[i].Padding = item.Padding
 		l.abstractListItems[i].Collapsed = item.Collapsed
+		l.abstractListItems[i].Checked = item.Checked
 		l.abstractListItems[i].index = i
 		l.abstractListItems[i].listContent = &l.content
 	}
@@ -357,9 +445,132 @@ func (l *List[T]) EnsureItemVisibleByIndex(index int) {
 	l.content.EnsureItemVisibleByIndex(index)
 }
 
+func (l *List[T]) ForceEnsureItemVisibleByIndex(index int) {
+	l.content.ForceEnsureItemVisibleByIndex(index)
+}
+
+// ListScrollPosition is an opaque snapshot of a list widget's scroll position
+// (e.g. [List] or [Table]), obtained from [List.ScrollPosition] and restored
+// with [List.SetScrollPosition] or [List.ForceSetScrollPosition]. The zero value
+// is the top of the list.
+type ListScrollPosition struct {
+	topItemIndex  int
+	topItemOffset int
+	offsetX       float64
+}
+
+// ScrollPosition returns a snapshot of the current scroll position, restorable
+// with [List.SetScrollPosition] or [List.ForceSetScrollPosition].
+func (l *List[T]) ScrollPosition() ListScrollPosition {
+	p := &l.inner.Widget().panel
+	topItemIndex, topItemOffset := p.topItem()
+	offsetX, _ := p.scrollOffset()
+	return ListScrollPosition{
+		topItemIndex:  topItemIndex,
+		topItemOffset: topItemOffset,
+		offsetX:       offsetX,
+	}
+}
+
+// SetScrollPosition scrolls to the given position with animation.
+func (l *List[T]) SetScrollPosition(position ListScrollPosition) {
+	p := &l.inner.Widget().panel
+	p.setTopItem(position.topItemIndex, position.topItemOffset)
+	p.forceSetScrollOffsetX(position.offsetX)
+}
+
+// ForceSetScrollPosition scrolls to the given position without animation.
+func (l *List[T]) ForceSetScrollPosition(position ListScrollPosition) {
+	p := &l.inner.Widget().panel
+	p.forceSetTopItem(position.topItemIndex, position.topItemOffset, true)
+	p.forceSetScrollOffsetX(position.offsetX)
+}
+
+// OnScroll sets the handler invoked when the scroll position changes.
+func (l *List[T]) OnScroll(callback func(context *guigui.Context, position ListScrollPosition)) {
+	l.inner.Widget().panel.OnScroll(func(context *guigui.Context, topItemIndex, topItemOffset int, offsetX float64) {
+		callback(context, ListScrollPosition{
+			topItemIndex:  topItemIndex,
+			topItemOffset: topItemOffset,
+			offsetX:       offsetX,
+		})
+	})
+}
+
+// SetStyle applies the preset combination of orthogonal properties for the given style.
+// SetStyle re-applies every property on each call, so a per-property override takes effect
+// only when its setter is called after SetStyle.
 func (l *List[T]) SetStyle(style ListStyle) {
-	l.content.SetStyle(style)
-	l.frame.SetStyle(style)
+	switch style {
+	case ListStyleNormal:
+		l.SetHighlightStyle(ListItemHighlightStyleSelection)
+		l.SetBackgroundStyle(ListBackgroundStyleContent)
+		l.SetFrameVisible(true)
+		l.SetCornerRounded(true)
+		l.SetSelectedItemBold(false)
+		l.SetHighlightVisibleWhenUnfocused(false)
+		l.content.setModeless(false)
+		l.content.setMultiSelectionClickDisabled(false)
+		l.content.setFullWidthHighlight(false)
+		l.content.setVerticalAdjust(listVerticalAdjustInset)
+	case ListStyleSidebar:
+		l.SetHighlightStyle(ListItemHighlightStyleSelection)
+		l.SetBackgroundStyle(ListBackgroundStyleNone)
+		l.SetFrameVisible(false)
+		l.SetCornerRounded(false)
+		l.SetSelectedItemBold(true)
+		l.SetHighlightVisibleWhenUnfocused(true)
+		l.content.setModeless(false)
+		l.content.setMultiSelectionClickDisabled(true)
+		l.content.setFullWidthHighlight(false)
+		l.content.setVerticalAdjust(listVerticalAdjustNone)
+	case ListStyleMenu:
+		l.SetHighlightStyle(ListItemHighlightStyleHover)
+		l.SetBackgroundStyle(ListBackgroundStyleMenu)
+		l.SetFrameVisible(false)
+		l.SetCornerRounded(true)
+		l.SetSelectedItemBold(false)
+		l.SetHighlightVisibleWhenUnfocused(true)
+		l.content.setModeless(true)
+		l.content.setMultiSelectionClickDisabled(true)
+		l.content.setFullWidthHighlight(true)
+		l.content.setVerticalAdjust(listVerticalAdjustOutset)
+	}
+}
+
+// SetHighlightStyle sets which item the list highlights.
+func (l *List[T]) SetHighlightStyle(style ListItemHighlightStyle) {
+	l.content.setHighlightStyle(style)
+}
+
+// SetBackgroundStyle sets the background fill drawn behind the items.
+func (l *List[T]) SetBackgroundStyle(style ListBackgroundStyle) {
+	l.content.setBackgroundStyle(style)
+}
+
+// SetFrameVisible sets whether the list draws its frame, header, and footer.
+func (l *List[T]) SetFrameVisible(visible bool) {
+	l.inner.Widget().frame.setFrameVisible(visible)
+}
+
+// SetCornerRounded sets whether the list clips its contents to rounded corners.
+func (l *List[T]) SetCornerRounded(rounded bool) {
+	l.content.setCornerRoundingDisabled(!rounded)
+}
+
+// SetSelectedItemBold sets whether the selected item's text is drawn in bold.
+func (l *List[T]) SetSelectedItemBold(bold bool) {
+	l.content.setBoldSelected(bold)
+}
+
+// SetHighlightVisibleWhenUnfocused sets whether the highlight stays drawn while the list is unfocused.
+func (l *List[T]) SetHighlightVisibleWhenUnfocused(visible bool) {
+	l.content.setHighlightVisibleWhenUnfocused(visible)
+}
+
+// SetHoverBackgroundVisible sets whether the hovered item shows a background in the selection highlight style.
+func (l *List[T]) SetHoverBackgroundVisible(visible bool) {
+	l.content.setHoverBackgroundVisible(visible)
 }
 
 func (l *List[T]) SetItemString(str string, index int) {
@@ -370,13 +581,23 @@ func (l *List[T]) setContentWidth(width int) {
 	l.content.SetContentWidth(width)
 }
 
+func (l *List[T]) setButtonInputReceptiveWhileUnfocused(receptive bool) {
+	l.content.buttonInputReceptiveWhileUnfocused = receptive
+}
+
+// focus focuses the list without changing the selection.
+func (l *List[T]) focus(context *guigui.Context) {
+	context.SetFocused(&l.content, true)
+}
+
 func (l *List[T]) scrollOffset() (float64, float64) {
-	return l.panel.scrollOffset()
+	return l.inner.Widget().panel.scrollOffset()
 }
 
 func (l *List[T]) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {
+	inner := l.inner.Widget()
 	s := l.content.Measure(context, constraints)
-	s.Y += l.headerHeight + l.footerHeight
+	s.Y += inner.headerHeight + inner.footerHeight
 	return s
 }
 
@@ -390,23 +611,34 @@ type listItemWidget[T comparable] struct {
 	text    Text
 	keyText Text
 
-	item        ListItem[T]
-	heightPlus1 int
-	style       ListStyle
+	item         ListItem[T]
+	heightPlus1  int
+	boldSelected bool
+	selected     bool
+
+	// resolvedTextColor is the color the item's texts are drawn in, resolved
+	// from the color type the parent list provides at [listItemWidget.Layout].
+	// A nil color leaves the color to the theme.
+	resolvedTextColor color.Color
 
 	layout             guigui.LinearLayout
+	scaleForLayout     float64
 	layoutItems        []guigui.LinearLayoutItem
 	wrapperLayoutItems []guigui.LinearLayoutItem
+
+	textCenterLayout      guigui.LinearLayout
+	textCenterLayoutItems []guigui.LinearLayoutItem
 }
 
-func (l *listItemWidget[T]) WriteStateKey(w *guigui.StateKeyWriter) {
+func (l *listItemWidget[T]) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	l.item.writeStateKey(w)
 	w.WriteInt(l.heightPlus1)
-	w.WriteUint64(uint64(l.style))
+	w.WriteBool(l.boldSelected)
+	w.WriteBool(l.selected)
 }
 
 func (l *listItemWidget[T]) setListItem(listItem ListItem[T]) {
-	if l.item == listItem {
+	if l.item.equals(&listItem) {
 		return
 	}
 	l.item = listItem
@@ -421,12 +653,16 @@ func (l *listItemWidget[T]) setHeight(height int) {
 	l.resetLayout()
 }
 
-func (l *listItemWidget[T]) setStyle(style ListStyle) {
-	if l.style == style {
+func (l *listItemWidget[T]) setBoldSelected(boldSelected bool) {
+	if l.boldSelected == boldSelected {
 		return
 	}
-	l.style = style
+	l.boldSelected = boldSelected
 	l.resetLayout()
+}
+
+func (l *listItemWidget[T]) setSelected(selected bool) {
+	l.selected = selected
 }
 
 func (l *listItemWidget[T]) setText(text string) {
@@ -434,7 +670,26 @@ func (l *listItemWidget[T]) setText(text string) {
 }
 
 func (l *listItemWidget[T]) textColor() color.Color {
-	return l.item.TextColor
+	clr, _ := l.item.TextStyle.Style.Color()
+	return clr
+}
+
+// setTextBaseStyles sets the base styles of the item's texts.
+func (l *listItemWidget[T]) setTextBaseStyles() {
+	style := l.item.TextStyle.Style
+	if l.item.Header || l.boldSelected && l.selected {
+		style.SetBold(true)
+	}
+	if l.resolvedTextColor != nil {
+		style.SetColor(l.resolvedTextColor)
+	}
+	l.text.SetBaseStyle(&style)
+
+	var keyStyle TextStyle
+	if l.resolvedTextColor != nil {
+		keyStyle.SetColor(l.resolvedTextColor)
+	}
+	l.keyText.SetBaseStyle(&keyStyle)
 }
 
 func (l *listItemWidget[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -446,7 +701,10 @@ func (l *listItemWidget[T]) Build(context *guigui.Context, adder *guigui.ChildAd
 	adder.AddWidget(&l.keyText)
 
 	l.text.SetValue(l.item.Text)
-	l.text.SetVerticalAlign(VerticalAlignMiddle)
+	l.text.SetHorizontalAlign(l.item.TextStyle.HorizontalAlign)
+	l.text.SetVerticalAlign(l.item.TextStyle.VerticalAlign)
+	l.setTextBaseStyles()
+	l.text.SetWrapMode(l.item.TextStyle.WrapMode)
 	l.keyText.SetOpacity(0.5)
 	l.keyText.SetValue(l.item.KeyText)
 	l.keyText.SetVerticalAlign(VerticalAlignMiddle)
@@ -460,12 +718,16 @@ func (l *listItemWidget[T]) Build(context *guigui.Context, adder *guigui.ChildAd
 func (l *listItemWidget[T]) resetLayout() {
 	l.layout = guigui.LinearLayout{}
 	l.layoutItems = slices.Delete(l.layoutItems, 0, len(l.layoutItems))
+	l.textCenterLayout = guigui.LinearLayout{}
+	l.textCenterLayoutItems = slices.Delete(l.textCenterLayoutItems, 0, len(l.textCenterLayoutItems))
 }
 
 func (l *listItemWidget[T]) ensureLayout(context *guigui.Context) guigui.LinearLayout {
-	if len(l.layout.Items) > 0 {
+	if len(l.layout.Items) > 0 && l.scaleForLayout == context.Scale() {
 		return l.layout
 	}
+	l.resetLayout()
+	l.scaleForLayout = context.Scale()
 
 	layout := guigui.LinearLayout{
 		Direction: guigui.LayoutDirectionHorizontal,
@@ -478,9 +740,21 @@ func (l *listItemWidget[T]) ensureLayout(context *guigui.Context) guigui.LinearL
 			Size:   guigui.FlexibleSize(1),
 		})
 	} else {
+		// Wrap the text in a vertical layout with flexible spacers above and
+		// below so the text widget collapses to its intrinsic height and is
+		// vertically centered within the row.
+		l.textCenterLayoutItems = append(l.textCenterLayoutItems,
+			guigui.LinearLayoutItem{Size: guigui.FlexibleSize(1)},
+			guigui.LinearLayoutItem{Widget: &l.text},
+			guigui.LinearLayoutItem{Size: guigui.FlexibleSize(1)},
+		)
+		l.textCenterLayout = guigui.LinearLayout{
+			Direction: guigui.LayoutDirectionVertical,
+			Items:     l.textCenterLayoutItems,
+		}
 		// TODO: Use bold font to measure the size, maybe?
 		l.layoutItems = append(l.layoutItems, guigui.LinearLayoutItem{
-			Widget: &l.text,
+			Layout: l.textCenterLayout,
 			Size:   guigui.FlexibleSize(1),
 		})
 		layout.Padding = ListItemTextPadding(context)
@@ -541,8 +815,8 @@ func (l *listItemWidget[T]) Layout(context *guigui.Context, widgetBounds *guigui
 			}
 		}
 	}
-	l.text.SetColor(clr)
-	l.keyText.SetColor(clr)
+	l.resolvedTextColor = clr
+	l.setTextBaseStyles()
 }
 
 func (l *listItemWidget[T]) Measure(context *guigui.Context, constraints guigui.Constraints) image.Point {
@@ -557,12 +831,12 @@ func (l *listItemWidget[T]) Draw(context *guigui.Context, widgetBounds *guigui.W
 		x1 := float32(b.Max.X - u/4)
 		y := float32(b.Min.Y) + float32(b.Dy())/2
 		width := float32(1 * context.Scale())
-		vector.StrokeLine(dst, x0, y, x1, y, width, draw.Color(context.ColorMode(), draw.SemanticColorBase, 0.8), false)
+		vector.StrokeLine(dst, x0, y, x1, y, width, draw.DividerColor(context.ColorMode()), false)
 		return
 	}
 	/*if l.item.Header {
 		bounds := widgetBounds.Bounds()
-		draw.DrawRoundedRect(context, dst, bounds, draw.Color(context.ColorMode(), draw.SemanticColorBase, 0.8), RoundedCornerRadius(context))
+		draw.DrawRoundedRect(context, dst, bounds, draw.DividerColor(context.ColorMode()), RoundedCornerRadius(context))
 	}*/
 }
 
@@ -584,6 +858,7 @@ type abstractListItem[T comparable] struct {
 	IndentLevel  int
 	Padding      guigui.Padding
 	Collapsed    bool
+	Checked      bool
 
 	index       int
 	available   bool
@@ -612,22 +887,49 @@ type listContent[T comparable] struct {
 
 	customBackground guigui.Widget
 	background2      listBackground2[T]
-	checkmark        Image
+	checkmarks       guigui.WidgetSlice[*Image]
 	expanderImages   guigui.WidgetSlice[*Image]
 
-	abstractList              abstractList[T, abstractListItem[T]]
-	stripeVisible             bool
-	unfocusedSelectionHidden  bool
-	style                     ListStyle
-	checkmarkIndexPlus1       int
+	abstractList             abstractList[T, abstractListItem[T]]
+	stripeVisible            bool
+	unfocusedSelectionHidden bool
+
+	// highlightStyle selects whether the highlight follows the selection or the hover.
+	highlightStyle ListItemHighlightStyle
+	// backgroundStyle selects the background fill drawn behind the items.
+	backgroundStyle ListBackgroundStyle
+	// highlightVisibleWhenUnfocused keeps the highlight drawn while the list is unfocused.
+	highlightVisibleWhenUnfocused bool
+	// fullWidthHighlight clamps the highlight rectangle to the full content width.
+	fullWidthHighlight bool
+	// hoverBackgroundVisible draws a background on the hovered item in the selection highlight style.
+	hoverBackgroundVisible bool
+	// cornerRoundingDisabled suppresses clipping the contents to rounded corners.
+	cornerRoundingDisabled bool
+	// boldSelected draws the selected item's text in bold.
+	boldSelected bool
+	// modeless keeps focus elsewhere and fires selection even while focused, as for a popup menu.
+	modeless bool
+	// multiSelectionClickDisabled suppresses the multi-selection click and drag gestures.
+	multiSelectionClickDisabled bool
+	// verticalAdjust is the sub-pixel vertical nudge applied to item bounds.
+	verticalAdjust listVerticalAdjust
+
+	reservesCheckmarkSpace    bool
+	hasCheckedItem            bool
 	hoveredItemIndexPlus1     int
 	lastHoveredItemIndexPlus1 int
 
 	keyboardHighlightIndexPlus1 int
 	lastCursorPosition          image.Point
 
+	// buttonInputReceptiveWhileUnfocused makes the list navigable by keyboard
+	// while it is not focused, as needed inside a modeless popup menu.
+	buttonInputReceptiveWhileUnfocused bool
+
 	indexToJumpPlus1          int
 	indexToEnsureVisiblePlus1 int
+	ensureVisibleForce        bool
 	jumpTick                  int64
 	dragSrcIndexPlus1         int
 	dragDstIndexPlus1         int
@@ -635,6 +937,7 @@ type listContent[T comparable] struct {
 	startPressingIndexPlus1   int
 	contentWidthPlus1         int
 	widthForCachedHeight      int
+	scaleForCachedHeight      float64
 	cachedHeight              int
 
 	itemBoundsForLayoutFromIndex []image.Rectangle
@@ -667,17 +970,17 @@ type listContent[T comparable] struct {
 	// prevCollapsed stores the previous Collapsed state keyed by item Value, to detect changes in SetItems.
 	prevCollapsed           map[T]collapsedEntry
 	prevCollapsedGeneration uint64
-	// onceRendered prevents animation on the very first render.
-	onceRendered bool
+	// onceDraw prevents animation on the very first render.
+	onceDraw bool
 
 	onItemSelected  func(index int)
 	onItemsSelected func(indices []int)
 
-	// listPanel is a back-reference to the list panel for virtual scrolling.
-	listPanel *listPanel[T]
+	// listPanel is a back-reference to the virtual-scroll panel.
+	listPanel *virtualScrollPanel
 }
 
-func (l *listContent[T]) availableItemCount() int {
+func (l *listContent[T]) itemCount() int {
 	var count int
 	for i := range l.abstractList.ItemCount() {
 		if l.isItemAvailable(i) {
@@ -687,27 +990,26 @@ func (l *listContent[T]) availableItemCount() int {
 	return count
 }
 
-// measureAvailableItemHeight returns the height of the item at the given
-// available-item index, or 0 if the index is out of range.
-func (l *listContent[T]) measureAvailableItemHeight(context *guigui.Context, availableIndex int) int {
-	var idx int
-	for i := range l.abstractList.ItemCount() {
-		if !l.isItemAvailable(i) {
-			continue
-		}
-		if idx == availableIndex {
-			return l.measureItemHeight(context, i, l.contentWidth())
-		}
-		idx++
+// measureItemHeight returns the height of the available item at the given
+// available-item index, or -1 if the index is out of range. Implements
+// [virtualScrollContent.measureItemHeight].
+func (l *listContent[T]) measureItemHeight(context *guigui.Context, availableIndex int) int {
+	if availableIndex < 0 || availableIndex >= len(l.tmpAvailableIndices) {
+		return -1
 	}
-	return 0
+	return l.measureItemHeightWithContentWidth(context, l.tmpAvailableIndices[availableIndex], l.contentWidth(context))
 }
 
-func (l *listContent[T]) contentWidth() int {
+func (l *listContent[T]) contentWidth(_ *guigui.Context) int {
 	if l.contentWidthPlus1 > 0 {
 		return l.contentWidthPlus1 - 1
 	}
 	return 0
+}
+
+// viewportPaddingY implements [virtualScrollContent.viewportPaddingY].
+func (l *listContent[T]) viewportPaddingY(context *guigui.Context) int {
+	return 2 * RoundedCornerRadius(context)
 }
 
 func (l *listContent[T]) SetBackground(widget guigui.Widget) {
@@ -734,10 +1036,19 @@ func (l *listContent[T]) OnItemExpanderToggled(f func(context *guigui.Context, i
 	guigui.SetEventHandler(l, listEventItemExpanderToggled, f)
 }
 
-func (l *listContent[T]) WriteStateKey(w *guigui.StateKeyWriter) {
+func (l *listContent[T]) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	l.abstractList.writeStateKey(w)
-	w.WriteUint64(uint64(l.style))
-	w.WriteInt(l.checkmarkIndexPlus1)
+	w.WriteUint64(uint64(l.highlightStyle))
+	w.WriteUint64(uint64(l.backgroundStyle))
+	w.WriteBool(l.highlightVisibleWhenUnfocused)
+	w.WriteBool(l.fullWidthHighlight)
+	w.WriteBool(l.hoverBackgroundVisible)
+	w.WriteBool(l.cornerRoundingDisabled)
+	w.WriteBool(l.boldSelected)
+	w.WriteBool(l.modeless)
+	w.WriteBool(l.multiSelectionClickDisabled)
+	w.WriteUint64(uint64(l.verticalAdjust))
+	w.WriteBool(l.reservesCheckmarkSpace)
 	w.WriteInt(l.contentWidthPlus1)
 	w.WriteInt(l.hoveredItemIndexPlus1)
 	w.WriteInt(l.lastHoveredItemIndexPlus1)
@@ -745,13 +1056,26 @@ func (l *listContent[T]) WriteStateKey(w *guigui.StateKeyWriter) {
 	w.WriteInt(l.expandAnimatingIndexPlus1)
 	w.WriteInt(l.expandAnimatingChildrenEnd)
 	w.WriteInt(l.expandAnimatingCount)
+	w.WriteBool(l.stripeVisible)
+	w.WriteBool(l.unfocusedSelectionHidden)
+	w.WriteInt(l.dragSrcIndexPlus1)
+	w.WriteInt(l.dragDstIndexPlus1)
 }
 
-func (l *listContent[T]) SetCheckmarkIndex(index int) {
-	if index < 0 {
-		index = -1
+func (l *listContent[T]) SetReservesCheckmarkSpace(reserves bool) {
+	if l.reservesCheckmarkSpace == reserves {
+		return
 	}
-	l.checkmarkIndexPlus1 = index + 1
+	l.reservesCheckmarkSpace = reserves
+	// Invalidate the cached height so Measure recalculates.
+	l.widthForCachedHeight = 0
+}
+
+// hasCheckmarkColumn reports whether the list reserves a column for checkmarks.
+// The column is reserved either explicitly via [SetReservesCheckmarkSpace] or
+// implicitly when at least one item is checked.
+func (l *listContent[T]) hasCheckmarkColumn() bool {
+	return l.reservesCheckmarkSpace || l.hasCheckedItem
 }
 
 func (l *listContent[T]) SetContentWidth(width int) {
@@ -817,10 +1141,13 @@ func (l *listContent[T]) Env(context *guigui.Context, key guigui.EnvKey, source 
 }
 
 func (l *listContent[T]) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
+	context.SetButtonInputReceptive(l, l.buttonInputReceptiveWhileUnfocused)
+
 	if l.customBackground != nil {
 		adder.AddWidget(l.customBackground)
 	}
 	adder.AddWidget(&l.background2)
+	l.checkmarks.SetLen(l.abstractList.ItemCount())
 	l.expanderImages.SetLen(l.abstractList.ItemCount())
 
 	// Only add items around the top item, extending downward and upward until
@@ -842,6 +1169,7 @@ func (l *listContent[T]) Build(context *guigui.Context, adder *guigui.ChildAdder
 		topIdx = len(availableIndices)
 	}
 	appBoundsHeight := context.AppBounds().Dy()
+	_, topOff := l.listPanel.topItem()
 
 	// Find the end of the downward range [topIdx, hi).
 	hi := topIdx
@@ -850,7 +1178,16 @@ func (l *listContent[T]) Build(context *guigui.Context, adder *guigui.ChildAdder
 		i := availableIndices[ai]
 		item, _ := l.abstractList.ItemByIndex(i)
 		h := item.Content.Measure(context, guigui.Constraints{}).Y
-		downH += h + item.Padding.Top + item.Padding.Bottom
+		visibleH := h + item.Padding.Top + item.Padding.Bottom
+		if ai == topIdx && topOff < 0 {
+			// The topItem may be scrolled partially (or fully) above the
+			// viewport top. Only the portion below the viewport top is
+			// visible, so subsequent items can still be in view even when
+			// h alone would exceed appBoundsHeight (e.g. one tall item that
+			// has been scrolled almost off the top).
+			visibleH = max(0, visibleH+topOff)
+		}
+		downH += visibleH
 		hi = ai + 1
 		if downH >= appBoundsHeight {
 			break
@@ -875,8 +1212,8 @@ func (l *listContent[T]) Build(context *guigui.Context, adder *guigui.ChildAdder
 	for ai := lo; ai < hi; ai++ {
 		i := availableIndices[ai]
 		item, _ := l.abstractList.ItemByIndex(i)
-		if l.checkmarkIndexPlus1 == i+1 {
-			adder.AddWidget(&l.checkmark)
+		if item.Checked {
+			adder.AddWidget(l.checkmarks.At(i))
 		}
 		var hasChild bool
 		if nextItem, ok := l.abstractList.ItemByIndex(i + 1); ok {
@@ -955,7 +1292,7 @@ func (l *listContent[T]) Layout(context *guigui.Context, widgetBounds *guigui.Wi
 	l.layoutItems(context, widgetBounds, layouter, cw)
 }
 
-// layoutItems lays out only items near the viewport using the listPanel's
+// layoutItems lays out only items near the viewport using the panel's
 // topItemIndex and topItemOffset.
 func (l *listContent[T]) layoutItems(context *guigui.Context, widgetBounds *guigui.WidgetBounds, layouter *guigui.ChildLayouter, cw int) {
 	bounds := widgetBounds.Bounds()
@@ -963,33 +1300,17 @@ func (l *listContent[T]) layoutItems(context *guigui.Context, widgetBounds *guig
 	// Clear the per-Layout content height cache.
 	clear(l.measuredContentHeights)
 
-	// Build a mapping from available-item order to real index.
+	// Build a mapping from available-item order to real index. A list without
+	// available items still runs through layoutTopItem below, which resets the
+	// panel's scroll state and marks it as scrolled to the end, so that the
+	// panel does not claim wheel input an ancestor scroll panel should get.
 	l.tmpAvailableIndices = l.appendAvailableIndices(l.tmpAvailableIndices[:0])
 	availableIndices := l.tmpAvailableIndices
-	if len(availableIndices) == 0 {
-		return
-	}
-
-	topIdx, topOff := l.listPanel.topItem()
-
-	// Clamp topIdx to valid range.
-	if topIdx >= len(availableIndices) {
-		topIdx = max(0, len(availableIndices)-1)
-		topOff = 0
-	}
-	if topIdx < 0 {
-		topIdx = 0
-		topOff = 0
-	}
 
 	baseX := bounds.Min.X + RoundedCornerRadius(context)
 	viewportTop := bounds.Min.Y
 	viewportBottom := bounds.Max.Y
 	viewportHeight := viewportBottom - viewportTop
-
-	// Normalize topIdx/topOff before layout so items are positioned correctly.
-	l.normalizeTopItem(context, availableIndices, cw, bounds)
-	topIdx, topOff = l.listPanel.topItem()
 
 	animRate := l.expandAnimationRate()
 
@@ -1000,48 +1321,22 @@ func (l *listContent[T]) layoutItems(context *guigui.Context, widgetBounds *guig
 	// then clip and remove items outside the animated region. However, the current per-child scaling
 	// is simpler and avoids the clipping complexity.
 
-	// Pre-pass: measure heights from topIdx downward to detect bottom gap.
-	// This is cheap since Measure results are typically cached.
-	{
-		y := RoundedCornerRadius(context) + topOff
-		var reachedEnd bool
-		for ai := topIdx; ai < len(availableIndices); ai++ {
-			if y >= viewportHeight {
-				break
-			}
-			h := l.measureItemHeight(context, availableIndices[ai], cw)
+	// Resolve the top item: clamp + normalize + bottom-clamp in one pass.
+	// viewportHeight is the full panel height; the content area sits between
+	// two RoundedCornerRadius paddings, so the effective viewport for clamp
+	// purposes is viewportHeight - 2*RCR.
+	rcr := RoundedCornerRadius(context)
+	topIdx, topOff := l.listPanel.layoutTopItem(context, viewportHeight-2*rcr,
+		func(ai int) int {
+			h := l.measureItemHeightWithContentWidth(context, availableIndices[ai], cw)
 			if l.isExpandAnimating() && l.isChildOfExpandAnimatingItem(availableIndices[ai]) {
-				y += int(float64(h) * animRate)
-			} else {
-				y += h
+				return int(float64(h) * animRate)
 			}
-			if ai == len(availableIndices)-1 {
-				reachedEnd = true
-			}
-		}
-		if reachedEnd {
-			bottomY := y + RoundedCornerRadius(context)
-			if gap := viewportHeight - bottomY; gap > 0 {
-				topOff += gap
-				// Pull topIdx backward if needed.
-				for topOff > 0 && topIdx > 0 {
-					topIdx--
-					topOff -= l.measureItemHeight(context, availableIndices[topIdx], cw)
-				}
-				if topIdx == 0 && topOff > 0 {
-					topOff = 0
-				}
-				l.listPanel.forceSetTopItem(topIdx, topOff)
-			}
-		}
-	}
+			return h
+		})
 
 	// Start Y at the top of the viewport plus the topItemOffset.
 	y := viewportTop + RoundedCornerRadius(context) + topOff
-
-	// Track total measured height for average calculation.
-	var totalMeasuredHeight int
-	var measuredCount int
 
 	// Lay out items downward from topIdx.
 	for ai := topIdx; ai < len(availableIndices); ai++ {
@@ -1050,8 +1345,6 @@ func (l *listContent[T]) layoutItems(context *guigui.Context, widgetBounds *guig
 		}
 		i := availableIndices[ai]
 		itemH := l.layoutItem(context, widgetBounds, layouter, i, baseX, y, cw)
-		totalMeasuredHeight += itemH
-		measuredCount++
 		if l.isExpandAnimating() && l.isChildOfExpandAnimatingItem(i) {
 			y += int(float64(itemH) * animRate)
 		} else {
@@ -1063,27 +1356,16 @@ func (l *listContent[T]) layoutItems(context *guigui.Context, widgetBounds *guig
 	y = viewportTop + RoundedCornerRadius(context) + topOff
 	for ai := topIdx - 1; ai >= 0; ai-- {
 		i := availableIndices[ai]
-		itemH := l.measureItemHeight(context, i, cw)
-		totalMeasuredHeight += itemH
-		measuredCount++
-
+		itemH := l.measureItemHeightWithContentWidth(context, i, cw)
 		if l.isExpandAnimating() && l.isChildOfExpandAnimatingItem(i) {
 			y -= int(float64(itemH) * animRate)
 		} else {
 			y -= itemH
 		}
 		l.layoutItem(context, widgetBounds, layouter, i, baseX, y, cw)
-
 		if y <= viewportTop {
 			break
 		}
-	}
-
-	// Report average measured height to listPanel.
-	if measuredCount > 0 {
-		l.listPanel.setEstimatedItemHeight(totalMeasuredHeight / measuredCount)
-	} else {
-		l.listPanel.setEstimatedItemHeight(0)
 	}
 }
 
@@ -1096,56 +1378,6 @@ func (l *listContent[T]) appendAvailableIndices(indices []int) []int {
 		indices = append(indices, i)
 	}
 	return indices
-}
-
-// normalizeTopItem adjusts topItemIndex and topItemOffset so that
-// topItemOffset stays within [-itemHeight, 0] by advancing or retreating
-// topItemIndex when items cross boundaries.
-func (l *listContent[T]) normalizeTopItem(context *guigui.Context, availableIndices []int, cw int, bounds image.Rectangle) {
-	if len(availableIndices) == 0 {
-		return
-	}
-
-	topIdx, topOff := l.listPanel.topItem()
-
-	// Move topItemIndex forward when topItemOffset scrolled past an item.
-	for topOff < 0 && topIdx < len(availableIndices)-1 {
-		i := availableIndices[topIdx]
-		itemH := l.measureItemHeight(context, i, cw)
-		if -topOff >= itemH {
-			topOff += itemH
-			topIdx++
-		} else {
-			break
-		}
-	}
-
-	// Move topItemIndex backward when topItemOffset is positive.
-	for topOff > 0 && topIdx > 0 {
-		topIdx--
-		i := availableIndices[topIdx]
-		itemH := l.measureItemHeight(context, i, cw)
-		topOff -= itemH
-	}
-
-	// Clamp: don't allow gap above first item.
-	if topIdx == 0 && topOff > 0 {
-		topOff = 0
-	}
-
-	// Clamp: don't scroll past the last item.
-	if topIdx >= len(availableIndices) {
-		topIdx = len(availableIndices) - 1
-		topOff = 0
-	}
-
-	// Clamp: don't allow negative index.
-	if topIdx < 0 {
-		topIdx = 0
-		topOff = 0
-	}
-
-	l.listPanel.forceSetTopItem(topIdx, topOff)
 }
 
 // measureItemContentHeight returns the content height of an item, caching the
@@ -1166,8 +1398,12 @@ func (l *listContent[T]) measureItemContentHeight(context *guigui.Context, index
 	return contentH
 }
 
-// measureItemHeight returns the total height of an item (content + padding).
-func (l *listContent[T]) measureItemHeight(context *guigui.Context, index int, cw int) int {
+// measureItemHeightWithContentWidth returns the total height (content +
+// padding) of the item at the given index, at the given content width.
+// Counterpart to the panel-facing [listContent.measureItemHeight] which
+// always uses [listContent.contentWidth] and keys by the available-item
+// index instead.
+func (l *listContent[T]) measureItemHeightWithContentWidth(context *guigui.Context, index int, cw int) int {
 	contentH := l.measureItemContentHeight(context, index, cw)
 	item, _ := l.abstractList.ItemByIndex(index)
 	return contentH + item.Padding.Top + item.Padding.Bottom
@@ -1184,10 +1420,12 @@ func (l *listContent[T]) layoutItem(context *guigui.Context, widgetBounds *guigu
 
 	p := image.Pt(baseX, y)
 
+	hasCheckmarkColumn := l.hasCheckmarkColumn()
+
 	// Record item bounds.
 	{
 		itemP := p
-		if l.checkmarkIndexPlus1 > 0 {
+		if hasCheckmarkColumn {
 			itemP.X += listItemCheckmarkSize(context) + listItemTextAndImagePadding(context)
 		}
 		itemP.X += ListItemIndentSize(context, item.IndentLevel)
@@ -1207,7 +1445,7 @@ func (l *listContent[T]) layoutItem(context *guigui.Context, widgetBounds *guigu
 		return itemH
 	}
 
-	if l.checkmarkIndexPlus1 == index+1 {
+	if item.Checked {
 		imgSize := listItemCheckmarkSize(context)
 		imgP := p
 		imgP.X += ListItemIndentSize(context, item.IndentLevel)
@@ -1216,7 +1454,7 @@ func (l *listContent[T]) layoutItem(context *guigui.Context, widgetBounds *guigu
 		imgP.Y += UnitSize(context) / 16
 		imgP.Y += item.Padding.Top
 		imgP.Y = l.adjustItemY(context, imgP.Y)
-		layouter.LayoutWidget(&l.checkmark, image.Rectangle{
+		layouter.LayoutWidget(l.checkmarks.At(index), image.Rectangle{
 			Min: imgP,
 			Max: imgP.Add(image.Pt(imgSize, imgSize)),
 		})
@@ -1251,7 +1489,7 @@ func (l *listContent[T]) layoutItem(context *guigui.Context, widgetBounds *guigu
 	}
 
 	itemP := p
-	if l.checkmarkIndexPlus1 > 0 {
+	if hasCheckmarkColumn {
 		itemP.X += listItemCheckmarkSize(context) + listItemTextAndImagePadding(context)
 	}
 	itemP.X += ListItemIndentSize(context, item.IndentLevel)
@@ -1279,11 +1517,11 @@ func (l *listContent[T]) Measure(context *guigui.Context, constraints guigui.Con
 	// Use the cached height if possible.
 	// This can return an inaccurate height if the content widgets change, but this is very unlikely.
 	// If a widget size is changed, widgets' Layout should be called soon anyway.
-	if width > 0 && width == l.widthForCachedHeight {
+	if width > 0 && width == l.widthForCachedHeight && context.Scale() == l.scaleForCachedHeight {
 		return image.Pt(width, l.cachedHeight)
 	}
 
-	hasCheckmark := l.checkmarkIndexPlus1 > 0
+	hasCheckmark := l.hasCheckmarkColumn()
 	offsetForCheckmark := listItemCheckmarkSize(context) + listItemTextAndImagePadding(context)
 
 	var w, h int
@@ -1327,6 +1565,7 @@ func (l *listContent[T]) Measure(context *guigui.Context, constraints guigui.Con
 		// Don't cache height during animation since it changes every tick.
 		if !l.isExpandAnimating() {
 			l.widthForCachedHeight = width
+			l.scaleForCachedHeight = context.Scale()
 			l.cachedHeight = h
 		}
 	}
@@ -1379,11 +1618,14 @@ func (l *listContent[T]) SetItems(items []abstractListItem[T]) {
 
 	// Detect collapse state changes and start animation.
 	// Also update each entry's generation to mark it as current.
-	// Also precompute item availability based on collapsed ancestors.
-	var lastCollapsedIndentLevel int
+	// Also recompute whether any item is checked.
+	l.hasCheckedItem = false
 	for i, item := range items {
+		if item.Checked {
+			l.hasCheckedItem = true
+		}
 		prev, ok := l.prevCollapsed[item.Value]
-		if l.onceRendered && ok && prev.collapsed != item.Collapsed {
+		if l.onceDraw && ok && prev.collapsed != item.Collapsed {
 			l.expandAnimatingIndexPlus1 = i + 1
 			l.expandAnimatingCount = expandCollapseMaxCount() - l.expandAnimatingCount
 			// Compute children range: all items after i with indent > item's indent,
@@ -1400,22 +1642,26 @@ func (l *listContent[T]) SetItems(items []abstractListItem[T]) {
 			collapsed:  item.Collapsed,
 			generation: gen,
 		}
+	}
 
+	// Precompute item availability based on collapsed ancestors.
+	// The animating item counts as expanded, so that the descendants visible in its expanded state
+	// take part in the animation in both directions, while nested collapsed items still hide theirs.
+	var lastCollapsedIndentLevel int
+	for i, item := range items {
 		if lastCollapsedIndentLevel > 0 && item.IndentLevel > lastCollapsedIndentLevel {
-			// During a collapse animation, treat children of the animating item as available
-			// so they remain visible and can animate out.
-			if l.isExpandAnimating() && l.isChildOfExpandAnimatingItem(i) {
-				items[i].available = true
-			} else {
-				items[i].available = false
-			}
+			items[i].available = false
+			continue
+		}
+		items[i].available = true
+		collapsed := item.Collapsed
+		if l.isExpandAnimating() && i == l.expandAnimatingIndexPlus1-1 {
+			collapsed = false
+		}
+		if collapsed {
+			lastCollapsedIndentLevel = item.IndentLevel
 		} else {
-			items[i].available = true
-			if item.Collapsed {
-				lastCollapsedIndentLevel = item.IndentLevel
-			} else {
-				lastCollapsedIndentLevel = 0
-			}
+			lastCollapsedIndentLevel = 0
 		}
 	}
 
@@ -1498,41 +1744,77 @@ func (l *listContent[T]) JumpToItemByIndex(index int) {
 }
 
 func (l *listContent[T]) EnsureItemVisibleByIndex(index int) {
+	l.ensureItemVisibleByIndex(index, false)
+}
+
+func (l *listContent[T]) ForceEnsureItemVisibleByIndex(index int) {
+	l.ensureItemVisibleByIndex(index, true)
+}
+
+func (l *listContent[T]) ensureItemVisibleByIndex(index int, force bool) {
 	if index < 0 {
 		return
 	}
 	l.indexToEnsureVisiblePlus1 = index + 1
+	l.ensureVisibleForce = force
 	l.indexToJumpPlus1 = 0
 	l.jumpTick = ebiten.Tick() + 1
 }
 
 func (l *listContent[T]) SetStripeVisible(visible bool) {
-	if l.stripeVisible == visible {
-		return
-	}
 	l.stripeVisible = visible
-	guigui.RequestRedraw(l)
 }
 
 func (l *listContent[T]) SetUnfocusedSelectionVisible(visible bool) {
-	hidden := !visible
-	if l.unfocusedSelectionHidden == hidden {
-		return
-	}
-	l.unfocusedSelectionHidden = hidden
-	guigui.RequestRedraw(l)
+	l.unfocusedSelectionHidden = !visible
 }
 
-func (l *listContent[T]) isHoveringVisible() bool {
-	return l.style == ListStyleMenu
+func (l *listContent[T]) showsHoverHighlight() bool {
+	return l.highlightStyle == ListItemHighlightStyleHover
 }
 
-func (l *listContent[T]) Style() ListStyle {
-	return l.style
+func (l *listContent[T]) showsSelectionHighlight() bool {
+	return l.highlightStyle == ListItemHighlightStyleSelection
 }
 
-func (l *listContent[T]) SetStyle(style ListStyle) {
-	l.style = style
+func (l *listContent[T]) setHighlightStyle(style ListItemHighlightStyle) {
+	l.highlightStyle = style
+}
+
+func (l *listContent[T]) setBackgroundStyle(style ListBackgroundStyle) {
+	l.backgroundStyle = style
+}
+
+func (l *listContent[T]) setHighlightVisibleWhenUnfocused(visible bool) {
+	l.highlightVisibleWhenUnfocused = visible
+}
+
+func (l *listContent[T]) setFullWidthHighlight(fullWidth bool) {
+	l.fullWidthHighlight = fullWidth
+}
+
+func (l *listContent[T]) setHoverBackgroundVisible(visible bool) {
+	l.hoverBackgroundVisible = visible
+}
+
+func (l *listContent[T]) setCornerRoundingDisabled(disabled bool) {
+	l.cornerRoundingDisabled = disabled
+}
+
+func (l *listContent[T]) setBoldSelected(bold bool) {
+	l.boldSelected = bold
+}
+
+func (l *listContent[T]) setModeless(modeless bool) {
+	l.modeless = modeless
+}
+
+func (l *listContent[T]) setMultiSelectionClickDisabled(disabled bool) {
+	l.multiSelectionClickDisabled = disabled
+}
+
+func (l *listContent[T]) setVerticalAdjust(adjust listVerticalAdjust) {
+	l.verticalAdjust = adjust
 }
 
 func (l *listContent[T]) calcDropDstIndex(context *guigui.Context) int {
@@ -1561,10 +1843,6 @@ func (l *listContent[T]) resetHoveredItemIndex() {
 	l.hoveredItemIndexPlus1 = 0
 	l.lastHoveredItemIndexPlus1 = 0
 	l.keyboardHighlightIndexPlus1 = 0
-}
-
-func (l *listContent[T]) keyboardHighlightIndex() int {
-	return l.keyboardHighlightIndexPlus1 - 1
 }
 
 func (l *listContent[T]) setKeyboardHighlightIndex(index int) {
@@ -1655,7 +1933,7 @@ func (l *listContent[T]) HandleButtonInput(context *guigui.Context, widgetBounds
 	down := isKeyRepeating(ebiten.KeyDown)
 	up := isKeyRepeating(ebiten.KeyUp)
 	if !down && !up {
-		if l.isHoveringVisible() && inpututil.IsKeyJustPressed(ebiten.KeyEnter) {
+		if l.showsHoverHighlight() && inpututil.IsKeyJustPressed(ebiten.KeyEnter) {
 			if l.selectKeyboardHighlightedItem() {
 				return guigui.HandleInputByWidget(l)
 			}
@@ -1663,13 +1941,13 @@ func (l *listContent[T]) HandleButtonInput(context *guigui.Context, widgetBounds
 		return guigui.HandleInputResult{}
 	}
 
-	if l.isHoveringVisible() {
+	if l.showsHoverHighlight() {
 		l.navigateKeyboardHighlight(down)
 		l.updateCheckmarkColor(context)
 		return guigui.HandleInputByWidget(l)
 	}
 
-	// Normal/Sidebar style: navigate the selection.
+	// Otherwise navigate the selection directly.
 	current := l.abstractList.SelectedItemIndex()
 
 	var next int
@@ -1712,22 +1990,32 @@ func (l *listContent[T]) lastSelectableVisibleIndex() int {
 }
 
 func (l *listContent[T]) updateCheckmarkColor(context *guigui.Context) {
-	colorMode := context.ColorMode()
-	if l.hoveredItemIndexPlus1 == l.checkmarkIndexPlus1 {
-		colorMode = ebiten.ColorModeDark
-	}
-	checkImg, err := theResourceImages.Get("check", colorMode)
+	defaultImg, err := theResourceImages.Get("check", context.ColorMode())
 	if err != nil {
 		panic(fmt.Sprintf("basicwidget: failed to get check image: %v", err))
 	}
-	l.checkmark.SetImage(checkImg)
+	hoveredImg, err := theResourceImages.Get("check", ebiten.ColorModeDark)
+	if err != nil {
+		panic(fmt.Sprintf("basicwidget: failed to get check image: %v", err))
+	}
+	for i := range l.abstractList.ItemCount() {
+		item, ok := l.abstractList.ItemByIndex(i)
+		if !ok || !item.Checked {
+			continue
+		}
+		img := defaultImg
+		if l.hoveredItemIndexPlus1 == i+1 {
+			img = hoveredImg
+		}
+		l.checkmarks.At(i).SetImage(img)
+	}
 }
 
 func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBounds *guigui.WidgetBounds) guigui.HandleInputResult {
 	// Reset dragging and pressing state when the list loses focus.
 	// This prevents accidental drags caused by mouse events leaking through
 	// a popup's closing animation (passthrough mode).
-	if !context.IsFocusedOrHasFocusedChild(l) {
+	if !context.IsFocusedOrHasFocusedDescendant(l) {
 		l.dragSrcIndexPlus1 = 0
 		l.dragDstIndexPlus1 = 0
 		l.pressStartPlus1 = image.Point{}
@@ -1748,7 +2036,7 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 
 	l.updateCheckmarkColor(context)
 
-	if l.isHoveringVisible() || l.hasMovableItems() {
+	if l.showsHoverHighlight() || l.hasMovableItems() {
 		l.lastHoveredItemIndexPlus1 = l.hoveredItemIndexPlus1
 	}
 
@@ -1766,7 +2054,7 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 				dy = float64(lowerY-y) / 4
 			}
 			if dy != 0 {
-				l.listPanel.setScrollOffsetByDelta(0, dy)
+				l.listPanel.forceSetScrollOffsetByDelta(0, dy)
 			}
 			if i := l.calcDropDstIndex(context); l.dragDstIndexPlus1-1 != i {
 				droppable := true
@@ -1781,7 +2069,6 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 				} else {
 					l.dragDstIndexPlus1 = 0
 				}
-				guigui.RequestRedraw(l)
 				return guigui.HandleInputByWidget(l)
 			}
 			return guigui.AbortHandlingInputByWidget(l)
@@ -1801,7 +2088,6 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 			l.dragDstIndexPlus1 = 0
 		}
 		l.dragSrcIndexPlus1 = 0
-		guigui.RequestRedraw(l)
 		return guigui.HandleInputByWidget(l)
 	}
 
@@ -1813,7 +2099,19 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 		switch {
 		case (left || right):
 			item, _ := l.abstractList.ItemByIndex(index)
-			if c.X < l.itemBoundsForLayoutFromIndex[index].Min.X {
+			onExpander := c.X < l.itemBoundsForLayoutFromIndex[index].Min.X
+
+			// A modeless list (e.g. a popup menu) should not take focus.
+			// For example, a context menu for a text field should not take a focus from the text field.
+			if !l.modeless {
+				if onExpander || item.Unselectable {
+					context.SetFocused(l, true)
+				} else {
+					context.SetFocused(item.Content, true)
+				}
+			}
+
+			if onExpander {
 				if left {
 					expanded := !item.Collapsed
 					guigui.DispatchEvent(l, listEventItemExpanderToggled, index, !expanded)
@@ -1828,22 +2126,10 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 				return guigui.AbortHandlingInputByWidget(l)
 			}
 
-			// A popup menu should not take a focus.
-			// For example, a context menu for a text field should not take a focus from the text field.
-			// TODO: It might be better to distinguish a menu and a popup menu in the future.
-			if l.style != ListStyleMenu {
-				if item, ok := l.abstractList.ItemByIndex(index); ok {
-					context.SetFocused(item.Content, true)
-				} else {
-					context.SetFocused(l, true)
-				}
-			}
-
-			if l.style == ListStyleNormal && l.abstractList.MultiSelection() {
+			if !l.multiSelectionClickDisabled && l.abstractList.MultiSelection() {
 				if ebiten.IsKeyPressed(ebiten.KeyShift) {
 					l.extendItemSelectionByIndex(index, false)
-				} else if !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) ||
-					isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) {
+				} else if ebiten.IsKeyPressed(context.KeyBindingMode().ShortcutModifierKey()) {
 					l.toggleItemSelectionByIndex(index, false)
 				} else if !l.abstractList.IsSelectedItemIndex(index) {
 					l.selectItemByIndex(index, false)
@@ -1852,9 +2138,9 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 				// or the user couldn't drag multiple items.
 				// This is updated when the user releases the mouse button.
 			} else {
-				// If the list is for a menu, the selection should be fired even if the list is focused,
+				// A modeless list fires the selection even when it is focused,
 				// in order to let the user know the item is selected.
-				l.selectItemByIndex(index, l.style == ListStyleMenu)
+				l.selectItemByIndex(index, l.modeless)
 			}
 
 			if left {
@@ -1870,8 +2156,7 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 			if ebiten.IsKeyPressed(ebiten.KeyShift) {
 				return guigui.AbortHandlingInputByWidget(l)
 			}
-			if !isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl) ||
-				isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta) {
+			if ebiten.IsKeyPressed(context.KeyBindingMode().ShortcutModifierKey()) {
 				return guigui.AbortHandlingInputByWidget(l)
 			}
 			if l.startPressingIndexPlus1 == 0 {
@@ -1896,6 +2181,11 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 				}
 			}
 			if start := l.pressStartPlus1.Sub(image.Pt(1, 1)); start.Y != c.Y {
+				pressedBounds := l.itemBounds(context, index)
+				// Reject stale press state whose start is no longer on the pressed item.
+				if start.Y < pressedBounds.Min.Y || start.Y >= pressedBounds.Max.Y {
+					return guigui.AbortHandlingInputByWidget(l)
+				}
 				itemBoundsMin := l.itemBounds(context, l.tmpSelectedIndices[0])
 				itemBoundsMax := l.itemBounds(context, l.tmpSelectedIndices[len(l.tmpSelectedIndices)-1])
 				minY := min((itemBoundsMin.Min.Y+start.Y)/2, (itemBoundsMin.Min.Y+itemBoundsMin.Max.Y)/2)
@@ -1909,10 +2199,9 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 
 		case inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft):
 			// For the multi selection, the index is updated when the user releases the mouse button.
-			if l.style == ListStyleNormal && l.abstractList.MultiSelection() && l.startPressingIndexPlus1 > 0 && l.dragSrcIndexPlus1 == 0 {
+			if !l.multiSelectionClickDisabled && l.abstractList.MultiSelection() && l.startPressingIndexPlus1 > 0 && l.dragSrcIndexPlus1 == 0 {
 				if !ebiten.IsKeyPressed(ebiten.KeyShift) &&
-					!(!isDarwin() && ebiten.IsKeyPressed(ebiten.KeyControl)) &&
-					!(isDarwin() && ebiten.IsKeyPressed(ebiten.KeyMeta)) {
+					!ebiten.IsKeyPressed(context.KeyBindingMode().ShortcutModifierKey()) {
 					l.selectItemByIndex(l.startPressingIndexPlus1-1, false)
 					l.pressStartPlus1 = image.Point{}
 					l.startPressingIndexPlus1 = 0
@@ -1927,10 +2216,30 @@ func (l *listContent[T]) HandlePointingInput(context *guigui.Context, widgetBoun
 
 	l.dragSrcIndexPlus1 = 0
 	l.pressStartPlus1 = image.Point{}
+
+	// A press on no item still focuses the list, and keeps the selection.
+	if !l.modeless && widgetBounds.IsHitAtCursor() {
+		if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+			context.SetFocused(l, true)
+			return guigui.HandleInputByWidget(l)
+		}
+		if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight) {
+			// Give a chance to a parent widget to handle the right click e.g. to open a context menu.
+			context.SetFocused(l, true)
+		}
+	}
 	return guigui.HandleInputResult{}
 }
 
 func (l *listContent[T]) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
+	// Clear press tracking once the button is released, in case a wrapping widget consumed the release frame.
+	if !ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft) && !inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
+		l.pressStartPlus1 = image.Point{}
+		l.startPressingIndexPlus1 = 0
+		l.dragSrcIndexPlus1 = 0
+		l.dragDstIndexPlus1 = 0
+	}
+
 	// Jump to the item if requested.
 	// This is done in Tick to wait for the list items are updated, or an item cannot be measured correctly.
 	if l.jumpTick > 0 && ebiten.Tick() >= l.jumpTick {
@@ -1942,8 +2251,9 @@ func (l *listContent[T]) Tick(context *guigui.Context, widgetBounds *guigui.Widg
 			l.indexToJumpPlus1 = 0
 		}
 		if idx := l.indexToEnsureVisiblePlus1 - 1; idx >= 0 && idx < l.abstractList.ItemCount() {
-			l.scrollToEnsureItemVisible(context, widgetBounds, idx)
+			l.scrollToEnsureItemVisible(context, widgetBounds, idx, l.ensureVisibleForce)
 			l.indexToEnsureVisiblePlus1 = 0
+			l.ensureVisibleForce = false
 		}
 		l.jumpTick = 0
 	}
@@ -1961,7 +2271,7 @@ func (l *listContent[T]) Tick(context *guigui.Context, widgetBounds *guigui.Widg
 }
 
 func (l *listContent[T]) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
-	l.onceRendered = true
+	l.onceDraw = true
 }
 
 // availableIndexForItemIndex converts a raw item index to the position in the available items list.
@@ -1979,8 +2289,9 @@ func (l *listContent[T]) availableIndexForItemIndex(itemIndex int) int {
 	return -1
 }
 
-// scrollToEnsureItemVisible adjusts the listPanel's topItem to make the given item visible.
-func (l *listContent[T]) scrollToEnsureItemVisible(context *guigui.Context, widgetBounds *guigui.WidgetBounds, itemIndex int) {
+// scrollToEnsureItemVisible adjusts the panel's topItem to make the given item visible.
+// When force is true, the new position is written instantly with no scroll animation.
+func (l *listContent[T]) scrollToEnsureItemVisible(context *guigui.Context, widgetBounds *guigui.WidgetBounds, itemIndex int, force bool) {
 	ai := l.availableIndexForItemIndex(itemIndex)
 	if ai < 0 {
 		return
@@ -1988,20 +2299,28 @@ func (l *listContent[T]) scrollToEnsureItemVisible(context *guigui.Context, widg
 
 	topIdx, topOff := l.listPanel.topItem()
 
+	setTop := func(idx, off int) {
+		if force {
+			l.listPanel.forceSetTopItem(idx, off, true)
+		} else {
+			l.listPanel.setTopItem(idx, off)
+		}
+	}
+
 	if ai < topIdx {
 		// Item is above viewport — scroll up to it.
-		l.listPanel.setTopItem(ai, 0)
+		setTop(ai, 0)
 		return
 	}
 
 	if ai == topIdx && topOff < 0 {
 		// Item is partially above viewport — align to top.
-		l.listPanel.setTopItem(ai, 0)
+		setTop(ai, 0)
 		return
 	}
 
 	// Check if item is below viewport.
-	// We need to compute the Y position of the item relative to the viewport top.
+	// The Y position of the item relative to the viewport top is needed.
 	bounds := widgetBounds.Bounds()
 	cw := bounds.Dx()
 	if l.contentWidthPlus1 > 0 {
@@ -2012,7 +2331,7 @@ func (l *listContent[T]) scrollToEnsureItemVisible(context *guigui.Context, widg
 	availableIndices := l.tmpAvailableIndices
 	y := topOff + RoundedCornerRadius(context)
 	for aIdx := topIdx; aIdx <= ai && aIdx < len(availableIndices); aIdx++ {
-		h := l.measureItemHeight(context, availableIndices[aIdx], cw)
+		h := l.measureItemHeightWithContentWidth(context, availableIndices[aIdx], cw)
 		if aIdx == ai {
 			// Check if the bottom of this item is below the viewport.
 			itemBottom := y + h
@@ -2020,8 +2339,8 @@ func (l *listContent[T]) scrollToEnsureItemVisible(context *guigui.Context, widg
 			if itemBottom > viewportHeight-RoundedCornerRadius(context) {
 				// Need to scroll down. Set the offset so this item's bottom aligns with viewport bottom.
 				diff := itemBottom - (viewportHeight - RoundedCornerRadius(context))
-				l.listPanel.forceSetTopItem(topIdx, topOff-diff)
-				// normalizeTopItem will fix the indices during the next layout.
+				setTop(topIdx, topOff-diff)
+				// layoutTopItem will fix the indices during the next layout.
 			}
 			return
 		}
@@ -2054,11 +2373,11 @@ func (l *listContent[T]) itemYFromIndexForMenu(context *guigui.Context, index in
 }
 
 func (l *listContent[T]) adjustItemY(context *guigui.Context, y int) int {
-	// Adjust the bounds based on the list style (inset or outset).
-	switch l.style {
-	case ListStyleNormal:
+	// Nudge the bounds by a sub-pixel inset or outset amount.
+	switch l.verticalAdjust {
+	case listVerticalAdjustInset:
 		y += int(0.5 * context.Scale())
-	case ListStyleMenu:
+	case listVerticalAdjustOutset:
 		y += int(-0.5 * context.Scale())
 	}
 	return y
@@ -2069,7 +2388,7 @@ func (l *listContent[T]) itemBounds(context *guigui.Context, index int) image.Re
 		return image.Rectangle{}
 	}
 	r := l.itemBoundsForLayoutFromIndex[index]
-	if l.checkmarkIndexPlus1 > 0 {
+	if l.hasCheckmarkColumn() {
 		r.Min.X -= listItemCheckmarkSize(context) + listItemTextAndImagePadding(context)
 	}
 	return r
@@ -2079,7 +2398,7 @@ func (l *listContent[T]) isHighlightedItemIndex(context *guigui.Context, index i
 	if !l.useHighlightedBackgroundColor(context) {
 		return false
 	}
-	if l.isHoveringVisible() {
+	if l.showsHoverHighlight() {
 		if l.hoveredItemIndexPlus1-1 != index {
 			return false
 		}
@@ -2105,14 +2424,41 @@ func (l *listContent[T]) itemColorType(context *guigui.Context, index int) ListI
 	if l.IsSelectedItemIndex(index) && !l.unfocusedSelectionHidden {
 		return ListItemColorTypeSelectedInUnfocusedList
 	}
+	if l.showsHoverBackground(index) {
+		return ListItemColorTypeHovered
+	}
 	return ListItemColorTypeDefault
+}
+
+// showsHoverBackground reports whether the item at index should show the hover background.
+func (l *listContent[T]) showsHoverBackground(index int) bool {
+	if !l.hoverBackgroundVisible {
+		return false
+	}
+	// The hover background applies only to the selection highlight style; the
+	// hover highlight style already draws the accent on the hovered item.
+	if !l.showsSelectionHighlight() {
+		return false
+	}
+	if l.hoveredItemIndexPlus1-1 != index {
+		return false
+	}
+	// The selection's own background takes precedence on the selected item.
+	if l.IsSelectedItemIndex(index) {
+		return false
+	}
+	item, ok := l.abstractList.ItemByIndex(index)
+	if !ok {
+		return false
+	}
+	return !item.Unselectable
 }
 
 func (l *listContent[T]) useHighlightedBackgroundColor(context *guigui.Context) bool {
 	if !context.IsEnabled(l) {
 		return false
 	}
-	return l.style == ListStyleSidebar || context.IsFocusedOrHasFocusedChild(l) || l.style == ListStyleMenu
+	return l.highlightVisibleWhenUnfocused || context.IsFocusedOrHasFocusedDescendant(l)
 }
 
 func (l *listContent[T]) selectedItemBackgroundColor(context *guigui.Context, index int) color.Color {
@@ -2131,16 +2477,16 @@ func (l *listBackground1[T]) setListContent(content *listContent[T]) {
 
 func (l *listBackground1[T]) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
 	var clr color.Color
-	switch l.content.style {
-	case ListStyleSidebar:
-	case ListStyleNormal:
-		clr = basicwidgetdraw.ControlColor(context.ColorMode(), context.IsEnabled(l))
-	case ListStyleMenu:
-		clr = basicwidgetdraw.ControlSecondaryColor(context.ColorMode(), context.IsEnabled(l))
+	switch l.content.backgroundStyle {
+	case ListBackgroundStyleNone:
+	case ListBackgroundStyleContent:
+		clr = draw.ContentBackgroundColor(context.ColorMode(), context.IsEnabled(l))
+	case ListBackgroundStyleMenu:
+		clr = draw.MenuBackgroundColor(context.ColorMode(), context.IsEnabled(l))
 	}
 	if clr != nil {
 		bounds := widgetBounds.Bounds()
-		basicwidgetdraw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
+		draw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
 	}
 
 	if l.content.stripeVisible && l.content.abstractList.ItemCount() > 0 {
@@ -2166,8 +2512,8 @@ func (l *listBackground1[T]) Draw(context *guigui.Context, widgetBounds *guigui.
 			if !bounds.Overlaps(vb) {
 				continue
 			}
-			clr := basicwidgetdraw.ControlSecondaryColor(context.ColorMode(), context.IsEnabled(l))
-			basicwidgetdraw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
+			clr := draw.ItemStripeBackgroundColor(context.ColorMode())
+			draw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
 		}
 	}
 }
@@ -2188,7 +2534,7 @@ func (l *listBackground2[T]) Draw(context *guigui.Context, widgetBounds *guigui.
 	vb := widgetBounds.VisibleBounds()
 
 	// Draw the selected item background.
-	if !l.content.isHoveringVisible() {
+	if l.content.showsSelectionHighlight() {
 		l.tmpItemIndices = l.content.AppendSelectedItemIndices(l.tmpItemIndices[:0])
 		for _, index := range l.tmpItemIndices {
 			clr := l.content.selectedItemBackgroundColor(context, index)
@@ -2199,12 +2545,12 @@ func (l *listBackground2[T]) Draw(context *guigui.Context, widgetBounds *guigui.
 				continue
 			}
 			bounds := l.content.itemBounds(context, index)
-			if l.content.style == ListStyleMenu {
+			if l.content.fullWidthHighlight {
 				bounds.Max.X = bounds.Min.X + widgetBounds.Bounds().Dx() - 2*RoundedCornerRadius(context)
 			}
 			if bounds.Overlaps(vb) {
 				item, _ := l.content.ItemByIndex(index)
-				var corners basicwidgetdraw.Corners
+				var corners draw.Corners
 				// If prev available item is adjacent to this item, don't draw the top corner.
 				if prevIndex, ok := l.content.prevAvailableItem(index); ok && item.Padding.Top == 0 {
 					if prevItem, ok := l.content.ItemByIndex(prevIndex); ok && prevItem.Padding.Bottom == 0 {
@@ -2225,21 +2571,24 @@ func (l *listBackground2[T]) Draw(context *guigui.Context, widgetBounds *guigui.
 						}
 					}
 				}
-				basicwidgetdraw.DrawRoundedRectWithSharpCorners(context, dst, bounds, clr, RoundedCornerRadius(context), corners)
+				draw.DrawRoundedRectWithSharpCorners(context, dst, bounds, clr, RoundedCornerRadius(context), corners)
 			}
 		}
 	}
 
 	hoveredItemIndex := l.content.hoveredItemIndexPlus1 - 1
 	hoveredItem, ok := l.content.abstractList.ItemByIndex(hoveredItemIndex)
-	if ok && l.content.isHoveringVisible() && hoveredItemIndex >= 0 && hoveredItemIndex < l.content.abstractList.ItemCount() && !hoveredItem.Unselectable && l.content.isItemAvailable(hoveredItemIndex) {
-		clr := l.content.selectedItemBackgroundColor(context, hoveredItemIndex)
-		bounds := l.content.itemBounds(context, hoveredItemIndex)
-		if l.content.style == ListStyleMenu {
-			bounds.Max.X = bounds.Min.X + widgetBounds.Bounds().Dx() - 2*RoundedCornerRadius(context)
-		}
-		if clr != nil && bounds.Overlaps(vb) {
-			basicwidgetdraw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
+	if ok && hoveredItemIndex >= 0 && hoveredItemIndex < l.content.abstractList.ItemCount() && !hoveredItem.Unselectable && l.content.isItemAvailable(hoveredItemIndex) {
+		ct := l.content.itemColorType(context, hoveredItemIndex)
+		if l.content.showsHoverHighlight() || ct == ListItemColorTypeHovered {
+			clr := ct.BackgroundColor(context)
+			bounds := l.content.itemBounds(context, hoveredItemIndex)
+			if l.content.fullWidthHighlight {
+				bounds.Max.X = bounds.Min.X + widgetBounds.Bounds().Dx() - 2*RoundedCornerRadius(context)
+			}
+			if clr != nil && bounds.Overlaps(vb) {
+				draw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
+			}
 		}
 	}
 
@@ -2294,7 +2643,7 @@ func (l *listBackground2[T]) Draw(context *guigui.Context, widgetBounds *guigui.
 			}
 		}
 		if ok {
-			vector.StrokeLine(dst, x0, y, x1, y, 2*float32(context.Scale()), draw.Color(context.ColorMode(), draw.SemanticColorAccent, 0.5), false)
+			vector.StrokeLine(dst, x0, y, x1, y, 2*float32(context.Scale()), draw.AccentColor(context.ColorMode()), false)
 		}
 	}
 }
@@ -2304,13 +2653,14 @@ type listFrame struct {
 
 	headerHeight int
 	footerHeight int
-	style        ListStyle
+	// frameHidden suppresses drawing the frame, header, and footer.
+	frameHidden bool
 }
 
-func (l *listFrame) WriteStateKey(w *guigui.StateKeyWriter) {
+func (l *listFrame) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteInt(l.headerHeight)
 	w.WriteInt(l.footerHeight)
-	w.WriteUint64(uint64(l.style))
+	w.WriteBool(l.frameHidden)
 }
 
 func (l *listFrame) SetHeaderHeight(height int) {
@@ -2321,8 +2671,8 @@ func (l *listFrame) SetFooterHeight(height int) {
 	l.footerHeight = height
 }
 
-func (l *listFrame) SetStyle(style ListStyle) {
-	l.style = style
+func (l *listFrame) setFrameVisible(visible bool) {
+	l.frameHidden = !visible
 }
 
 func (l *listFrame) headerBounds(context *guigui.Context, widgetBounds *guigui.WidgetBounds) image.Rectangle {
@@ -2338,14 +2688,14 @@ func (l *listFrame) footerBounds(context *guigui.Context, widgetBounds *guigui.W
 }
 
 func (l *listFrame) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
-	if l.style == ListStyleSidebar || l.style == ListStyleMenu {
+	if l.frameHidden {
 		return
 	}
 
 	// Draw a header.
 	if l.headerHeight > 0 {
 		bounds := l.headerBounds(context, widgetBounds)
-		basicwidgetdraw.DrawRoundedRectWithSharpCorners(context, dst, bounds, basicwidgetdraw.ControlColor(context.ColorMode(), context.IsEnabled(l)), RoundedCornerRadius(context), basicwidgetdraw.Corners{
+		draw.DrawRoundedRectWithSharpCorners(context, dst, bounds, draw.ContentBackgroundColor(context.ColorMode(), context.IsEnabled(l)), RoundedCornerRadius(context), draw.Corners{
 			TopStart:    false,
 			TopEnd:      false,
 			BottomStart: true,
@@ -2356,17 +2706,14 @@ func (l *listFrame) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBou
 		x1 := float32(bounds.Max.X)
 		y0 := float32(bounds.Max.Y)
 		y1 := float32(bounds.Max.Y)
-		clr := draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.9, 0.4)
-		if !context.IsEnabled(l) {
-			clr = draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.8, 0.3)
-		}
+		clr := draw.HeaderSeparatorColor(context.ColorMode(), context.IsEnabled(l))
 		vector.StrokeLine(dst, x0, y0, x1, y1, float32(context.Scale()), clr, false)
 	}
 
 	// Draw a footer.
 	if l.footerHeight > 0 {
 		bounds := l.footerBounds(context, widgetBounds)
-		basicwidgetdraw.DrawRoundedRectWithSharpCorners(context, dst, bounds, basicwidgetdraw.ControlColor(context.ColorMode(), context.IsEnabled(l)), RoundedCornerRadius(context), basicwidgetdraw.Corners{
+		draw.DrawRoundedRectWithSharpCorners(context, dst, bounds, draw.ContentBackgroundColor(context.ColorMode(), context.IsEnabled(l)), RoundedCornerRadius(context), draw.Corners{
 			TopStart:    true,
 			TopEnd:      true,
 			BottomStart: false,
@@ -2377,21 +2724,15 @@ func (l *listFrame) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBou
 		x1 := float32(bounds.Max.X)
 		y0 := float32(bounds.Min.Y)
 		y1 := float32(bounds.Min.Y)
-		clr := draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.9, 0.4)
-		if !context.IsEnabled(l) {
-			clr = draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.8, 0.3)
-		}
+		clr := draw.HeaderSeparatorColor(context.ColorMode(), context.IsEnabled(l))
 		vector.StrokeLine(dst, x0, y0, x1, y1, float32(context.Scale()), clr, false)
 	}
 
 	bounds := widgetBounds.Bounds()
-	border := basicwidgetdraw.RoundedRectBorderTypeInset
-	if l.style != ListStyleNormal {
-		border = basicwidgetdraw.RoundedRectBorderTypeOutset
-	}
-	clr1, clr2 := basicwidgetdraw.BorderColors(context.ColorMode(), basicwidgetdraw.RoundedRectBorderType(border))
+	border := draw.RoundedRectBorderTypeInset
+	clr1, clr2 := draw.BorderColors(context.ColorMode(), draw.RoundedRectBorderType(border))
 	borderWidth := listBorderWidth(context)
-	basicwidgetdraw.DrawRoundedRectBorder(context, dst, bounds, clr1, clr2, RoundedCornerRadius(context), borderWidth, border)
+	draw.DrawRoundedRectBorder(context, dst, bounds, clr1, clr2, RoundedCornerRadius(context), borderWidth, border)
 }
 
 func listItemCheckmarkSize(context *guigui.Context) int {

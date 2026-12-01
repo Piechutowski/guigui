@@ -14,7 +14,6 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
@@ -41,7 +40,7 @@ type RadioButtonGroup[T comparable] struct {
 	valuesString string
 }
 
-func (r *RadioButtonGroup[T]) WriteStateKey(w *guigui.StateKeyWriter) {
+func (r *RadioButtonGroup[T]) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteString(r.valuesString)
 }
 
@@ -117,7 +116,7 @@ type RadioButton[T comparable] struct {
 	prevHovered bool
 }
 
-func (r *RadioButton[T]) WriteStateKey(w *guigui.StateKeyWriter) {
+func (r *RadioButton[T]) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	var selected bool
 	if r.group != nil {
 		selected = r.group.SelectedIndex() == r.index
@@ -196,36 +195,19 @@ func (r *RadioButton[T]) Draw(context *guigui.Context, widgetBounds *guigui.Widg
 	cm := context.ColorMode()
 	radius := LineHeight(context) / 2
 
-	var backgroundColor color.Color
 	isSelected := r.group.SelectedIndex() == r.index
-	if context.IsEnabled(r) {
-		if isSelected {
-			if r.isActive(context, widgetBounds) {
-				backgroundColor = draw.Color2(cm, draw.SemanticColorAccent, 0.45, 0.45)
-			} else {
-				backgroundColor = draw.Color(cm, draw.SemanticColorAccent, 0.5)
-			}
-		} else {
-			if r.isActive(context, widgetBounds) {
-				backgroundColor = basicwidgetdraw.ControlSecondaryColor(cm, true)
-			} else {
-				backgroundColor = basicwidgetdraw.ControlColor(cm, true)
-			}
-		}
-	} else {
-		backgroundColor = basicwidgetdraw.ControlColor(cm, false)
-	}
-	basicwidgetdraw.DrawRoundedRect(context, dst, bounds, backgroundColor, radius)
+	backgroundColor := draw.CheckableControlBackgroundColor(cm, isSelected, r.isActive(context, widgetBounds), context.IsEnabled(r))
+	draw.DrawRoundedRect(context, dst, bounds, backgroundColor, radius)
 
 	// Border
 	strokeWidth := float32(1 * context.Scale())
 	var borderClr1, borderClr2 color.Color
 	if isSelected && context.IsEnabled(r) {
-		borderClr1, borderClr2 = basicwidgetdraw.BorderAccentSecondaryColors(cm, basicwidgetdraw.RoundedRectBorderTypeInset)
+		borderClr1, borderClr2 = draw.BorderAccentSecondaryColors(cm, draw.RoundedRectBorderTypeInset)
 	} else {
-		borderClr1, borderClr2 = basicwidgetdraw.BorderColors(cm, basicwidgetdraw.RoundedRectBorderTypeInset)
+		borderClr1, borderClr2 = draw.BorderColors(cm, draw.RoundedRectBorderTypeInset)
 	}
-	basicwidgetdraw.DrawRoundedRectBorder(context, dst, bounds, borderClr1, borderClr2, radius, strokeWidth, basicwidgetdraw.RoundedRectBorderTypeInset)
+	draw.DrawRoundedRectBorder(context, dst, bounds, borderClr1, borderClr2, radius, strokeWidth, draw.RoundedRectBorderTypeInset)
 
 	if isSelected {
 		innerBounds := bounds
@@ -235,15 +217,8 @@ func (r *RadioButton[T]) Draw(context *guigui.Context, widgetBounds *guigui.Widg
 		innerBounds.Max.X = innerBounds.Min.X + innerRadius*2
 		innerBounds.Max.Y = innerBounds.Min.Y + innerRadius*2
 
-		imageCM := ebiten.ColorModeDark
-		if cm == ebiten.ColorModeLight && !context.IsEnabled(r) {
-			imageCM = ebiten.ColorModeLight
-		}
-		innerColor := draw.Color(imageCM, draw.SemanticColorBase, 0)
-		if !context.IsEnabled(r) {
-			innerColor = draw.ScaleAlpha(innerColor, 0.5)
-		}
-		basicwidgetdraw.DrawRoundedRect(context, dst, innerBounds, innerColor, innerRadius)
+		innerColor := draw.RadioButtonMarkColor(cm, context.IsEnabled(r))
+		draw.DrawRoundedRect(context, dst, innerBounds, innerColor, innerRadius)
 	}
 }
 

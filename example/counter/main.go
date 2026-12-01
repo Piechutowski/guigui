@@ -9,8 +9,6 @@ import (
 	"os"
 	"slices"
 
-	"github.com/hajimehoshi/ebiten/v2"
-
 	"github.com/guigui-gui/guigui"
 	"github.com/guigui-gui/guigui/basicwidget"
 )
@@ -39,7 +37,9 @@ func (r *Root) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	adder.AddWidget(&r.incButton)
 
 	r.counterText.SetSelectable(true)
-	r.counterText.SetBold(true)
+	var style basicwidget.TextStyle
+	style.SetBold(true)
+	r.counterText.SetBaseStyle(&style)
 	r.counterText.SetHorizontalAlign(basicwidget.HorizontalAlignCenter)
 	r.counterText.SetVerticalAlign(basicwidget.VerticalAlignMiddle)
 	r.counterText.SetScale(4)
@@ -119,9 +119,6 @@ func main() {
 	op := &guigui.RunOptions{
 		Title:         "Counter",
 		WindowMinSize: image.Pt(600, 300),
-		RunGameOptions: &ebiten.RunGameOptions{
-			ApplePressAndHoldEnabled: true,
-		},
 	}
 	if err := guigui.Run(&Root{}, op); err != nil {
 		fmt.Fprintln(os.Stderr, err)

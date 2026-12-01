@@ -11,8 +11,6 @@ import (
 	"os"
 	"slices"
 
-	"github.com/hajimehoshi/ebiten/v2"
-
 	"github.com/guigui-gui/guigui"
 	"github.com/guigui-gui/guigui/basicwidget"
 )
@@ -53,7 +51,11 @@ func (w *itemWidget) Layout(context *guigui.Context, widgetBounds *guigui.Widget
 			clr = ct.TextColor(context)
 		}
 	}
-	w.text.SetColor(clr)
+	var style basicwidget.TextStyle
+	if clr != nil {
+		style.SetColor(clr)
+	}
+	w.text.SetBaseStyle(&style)
 	w.layout(context).LayoutWidgets(context, widgetBounds.Bounds(), layouter)
 }
 
@@ -65,7 +67,7 @@ func (w *itemWidget) Measure(context *guigui.Context, constraints guigui.Constra
 	return s
 }
 
-func (w *itemWidget) WriteStateKey(sw *guigui.StateKeyWriter) {
+func (w *itemWidget) WriteStateKey(context *guigui.Context, sw *guigui.StateKeyWriter) {
 	sw.WriteInt(w.height)
 }
 
@@ -93,7 +95,7 @@ type Root struct {
 	layoutItems []guigui.LinearLayoutItem
 }
 
-func (r *Root) WriteStateKey(w *guigui.StateKeyWriter) {
+func (r *Root) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	// Build conditionally repopulates r.items when the slice is empty, so
 	// tracking its length is enough to trigger a rebuild when the Randomize
 	// handlers clear it.
@@ -142,12 +144,11 @@ func (r *Root) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	// In usual cases, List.SetItems should be called every Build for simplicity.
 	// However, this might be a bottleneck when the number of items is huge, so only call it when necessary in this example.
 	if len(r.items) == 0 {
-		for i := range itemCount {
+		for i, w := range r.itemWidgets.All() {
 			scale := r.itemHeightScales[i]
 			if scale == 0 {
 				scale = 1
 			}
-			w := r.itemWidgets.At(i)
 			w.SetValue(fmt.Sprintf("Item %d", i+1))
 			w.SetHeight(u * scale)
 			r.items = append(r.items, basicwidget.ListItem[int]{
@@ -202,9 +203,6 @@ func main() {
 		Title:         "Big List",
 		WindowMinSize: image.Pt(400, 300),
 		WindowSize:    image.Pt(600, 600),
-		RunGameOptions: &ebiten.RunGameOptions{
-			ApplePressAndHoldEnabled: true,
-		},
 	}
 	if err := guigui.Run(r, op); err != nil {
 		fmt.Fprintln(os.Stderr, err)

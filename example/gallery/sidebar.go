@@ -85,6 +85,10 @@ func (s *sidebarContent) Build(context *guigui.Context, adder *guigui.ChildAdder
 			Value: "texts",
 		},
 		{
+			Text:  "Rich Texts",
+			Value: "richtexts",
+		},
+		{
 			Text:  "Text Inputs",
 			Value: "textinputs",
 		},
@@ -95,6 +99,10 @@ func (s *sidebarContent) Build(context *guigui.Context, adder *guigui.ChildAdder
 		{
 			Text:  "Sliders",
 			Value: "sliders",
+		},
+		{
+			Text:  "Progress Bars",
+			Value: "progressbars",
 		},
 		{
 			Text:  "Lists",

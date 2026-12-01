@@ -9,8 +9,6 @@ import (
 	"os"
 	"slices"
 
-	"github.com/hajimehoshi/ebiten/v2"
-
 	"github.com/guigui-gui/guigui"
 	"github.com/guigui-gui/guigui/basicwidget"
 	_ "github.com/guigui-gui/guigui/basicwidget/cjkfont"
@@ -32,9 +30,11 @@ type Root struct {
 	checkboxes        Checkboxes
 	radioButtons      RadioButtons
 	texts             Texts
+	richTexts         RichTexts
 	textInputs        TextInputs
 	numberInputs      NumberInputs
 	sliders           Sliders
+	progressBars      ProgressBars
 	lists             Lists
 	selects           Selects
 	comboboxes        Comboboxes
@@ -56,7 +56,7 @@ func (r *Root) Env(context *guigui.Context, key guigui.EnvKey, source *guigui.En
 	}
 }
 
-func (r *Root) contentWidgeet() guigui.Widget {
+func (r *Root) contentWidget() guigui.Widget {
 	switch r.model.Mode() {
 	case "settings":
 		return &r.settings
@@ -72,12 +72,16 @@ func (r *Root) contentWidgeet() guigui.Widget {
 		return &r.radioButtons
 	case "texts":
 		return &r.texts
+	case "richtexts":
+		return &r.richTexts
 	case "textinputs":
 		return &r.textInputs
 	case "numberinputs":
 		return &r.numberInputs
 	case "sliders":
 		return &r.sliders
+	case "progressbars":
+		return &r.progressBars
 	case "lists":
 		return &r.lists
 	case "selects":
@@ -97,7 +101,7 @@ func (r *Root) contentWidgeet() guigui.Widget {
 func (r *Root) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
 	adder.AddWidget(&r.background)
 	adder.AddWidget(&r.sidebar)
-	if content := r.contentWidgeet(); content != nil {
+	if content := r.contentWidget(); content != nil {
 		adder.AddWidget(content)
 	}
 	return nil
@@ -112,7 +116,7 @@ func (r *Root) Layout(context *guigui.Context, widgetBounds *guigui.WidgetBounds
 			Size:   guigui.FixedSize(8 * basicwidget.UnitSize(context)),
 		},
 		guigui.LinearLayoutItem{
-			Widget: r.contentWidgeet(),
+			Widget: r.contentWidget(),
 			Size:   guigui.FlexibleSize(1),
 		},
 	)
@@ -126,9 +130,6 @@ func main() {
 	op := &guigui.RunOptions{
 		Title:      "Component Gallery",
 		WindowSize: image.Pt(800, 800),
-		RunGameOptions: &ebiten.RunGameOptions{
-			ApplePressAndHoldEnabled: true,
-		},
 	}
 	if err := guigui.Run(&Root{}, op); err != nil {
 		fmt.Fprintln(os.Stderr, err)

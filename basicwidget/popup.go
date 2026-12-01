@@ -5,13 +5,13 @@ package basicwidget
 
 import (
 	"image"
+	"image/color"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"github.com/guigui-gui/guigui"
-	"github.com/guigui-gui/guigui/basicwidget/basicwidgetdraw"
 	"github.com/guigui-gui/guigui/basicwidget/internal/draw"
 )
 
@@ -19,6 +19,15 @@ var (
 	popupEventOpen  guigui.EventKey = guigui.GenerateEventKey()
 	popupEventClose guigui.EventKey = guigui.GenerateEventKey()
 )
+
+// openPopups holds every currently-open popup, used to coordinate subordinate
+// popups (e.g. tooltips) with non-subordinate ones.
+var openPopups = map[*popup]struct{}{}
+
+// lastNonSubordinatePopupOpenTick is the tick (see [ebiten.Tick]) when the most
+// recent non-subordinate popup opened. A subordinate popup refuses to open if
+// this is later than its recorded trigger tick.
+var lastNonSubordinatePopupOpenTick int64
 
 func easeOutQuad(t float64) float64 {
 	// https://greweb.me/2012/02/bezier-curve-based-easing-functions-from-concept-to-implementation
@@ -50,6 +59,7 @@ const (
 	PopupCloseReasonFuncCall
 	PopupCloseReasonClickOutside
 	PopupCloseReasonReopen
+	PopupCloseReasonAuto
 )
 
 // Popup is a widget that displays its content on a separate layer.
@@ -89,6 +99,14 @@ func (p *Popup) IsOpen() bool {
 	return p.popup.Widget().IsOpen()
 }
 
+func (p *Popup) setSubordinate(subordinate bool) {
+	p.popup.Widget().setSubordinate(subordinate)
+}
+
+func (p *Popup) recordSubordinateTrigger() {
+	p.popup.Widget().recordSubordinateTrigger()
+}
+
 func (p *Popup) OnClose(f func(context *guigui.Context, reason PopupCloseReason)) {
 	p.popup.Widget().OnClose(f)
 }
@@ -121,8 +139,10 @@ func (p *Popup) SetBackgroundBounds(bounds image.Rectangle) {
 	p.popup.Widget().backgroundBounds = bounds
 }
 
-func (p *Popup) SetBackgroundSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	p.popup.Widget().setBackgroundSemanticColor(semanticColor)
+// SetTintColor sets the color the popup derives its background from.
+// A nil tint restores the default background.
+func (p *Popup) SetTintColor(tint color.Color) {
+	p.popup.Widget().setTintColor(tint)
 }
 
 func (p *Popup) setDrawerEdge(edge DrawerEdge) {
@@ -179,6 +199,8 @@ type popup struct {
 	closeByClickingOutside             bool
 	closeByClickingOutsideExcludedRect image.Rectangle
 	modeless                           bool
+	subordinate                        bool
+	subordinateTriggerTick             int64
 	animateOnFading                    bool
 	contentPosition                    image.Point
 	nextContentPosition                image.Point
@@ -188,7 +210,7 @@ type popup struct {
 	drawerEdge                         DrawerEdge
 }
 
-func (p *popup) WriteStateKey(w *guigui.StateKeyWriter) {
+func (p *popup) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	w.WriteUint64(uint64(p.style))
 	writeRectangle(w, p.backgroundBounds)
 	writeRectangle(w, p.contentBounds)
@@ -216,6 +238,20 @@ func (p *popup) setStyle(style popupStyle) {
 
 func (p *popup) IsOpen() bool {
 	return p.showing || p.hiding || p.openingCount > 0 || p.toOpen
+}
+
+func (p *popup) setSubordinate(subordinate bool) {
+	p.subordinate = subordinate
+}
+
+func (p *popup) isSubordinate() bool {
+	return p.subordinate
+}
+
+// recordSubordinateTrigger records the reference tick for a subordinate popup;
+// SetOpen refuses to open it if a non-subordinate popup opens after this call.
+func (p *popup) recordSubordinateTrigger() {
+	p.subordinateTriggerTick = ebiten.Tick()
 }
 
 func (p *popup) setOnOpen(f func(context *guigui.Context)) {
@@ -275,8 +311,8 @@ func (p *popup) SetBackgroundBlurred(blurred bool) {
 	p.backgroundBlurred = blurred
 }
 
-func (p *popup) setBackgroundSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	p.contentAndFrame.Widget().setBackgroundSemanticColor(semanticColor)
+func (p *popup) setTintColor(tint color.Color) {
+	p.contentAndFrame.Widget().setTintColor(tint)
 }
 
 func (p *popup) SetCloseByClickingOutside(closeByClickingOutside bool) {
@@ -417,17 +453,51 @@ func (p *popup) HandlePointingInput(context *guigui.Context, widgetBounds *guigu
 }
 
 func (p *popup) SetOpen(open bool) {
-	toOpen := open
-	toClose := !open
-	if p.toOpen == toOpen && p.toClose == toClose {
+	// A subordinate popup must not cover a non-subordinate popup that opened
+	// after its trigger began (see recordSubordinateTrigger).
+	if open && p.isSubordinate() && lastNonSubordinatePopupOpenTick > p.subordinateTriggerTick {
 		return
 	}
-	p.toOpen = toOpen
-	p.toClose = toClose
+
+	if p.requestedOpen() == open {
+		return
+	}
+	p.toOpen = open
+	p.toClose = !open
+	if !open {
+		p.openAfterClose = false
+	}
+	if open {
+		// Record the open tick that subordinate popups compare their trigger against.
+		if _, ok := openPopups[p]; !ok && !p.isSubordinate() {
+			lastNonSubordinatePopupOpenTick = ebiten.Tick()
+		}
+		// Close every open subordinate popup so it does not linger over the newly-opened one.
+		// SetOpen(false) only flips the close flag, so it is safe to iterate openPopups here.
+		for q := range openPopups {
+			if q == p || !q.isSubordinate() {
+				continue
+			}
+			q.setCloseReason(PopupCloseReasonAuto)
+			q.SetOpen(false)
+		}
+		openPopups[p] = struct{}{}
+	}
 	// A closed popup is typically gated out of its parent's Build, so the
 	// state-key-based auto-rebuild doesn't fire when it's not in the tree.
-	// RequestRebuild falls back to rebuilding the root in that case.
-	guigui.RequestRebuild(p)
+	// Request a whole-tree rebuild so the open/close is reflected; the popup's
+	// region (and the area it vacates) is repainted as the tree diff changes.
+	guigui.RequestRebuild()
+}
+
+func (p *popup) requestedOpen() bool {
+	if p.toOpen || p.openAfterClose {
+		return true
+	}
+	if p.toClose || p.hiding {
+		return false
+	}
+	return p.showing || p.openingCount > 0
 }
 
 func (p *popup) setCloseReason(reason PopupCloseReason) {
@@ -474,15 +544,13 @@ func (p *popup) canUpdateContent() bool {
 
 func (p *popup) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds) error {
 	if p.toOpen {
-		if !p.showing {
-			if p.openingCount > 0 {
-				p.close(context, PopupCloseReasonReopen)
-				p.openAfterClose = true
-			} else {
-				guigui.DispatchEvent(p, popupEventOpen)
-				p.showing = true
-				p.hiding = false
-			}
+		if p.hiding {
+			p.close(context, PopupCloseReasonReopen)
+			p.openAfterClose = true
+		} else if p.openingCount == 0 {
+			guigui.DispatchEvent(p, popupEventOpen)
+			p.showing = true
+			p.hiding = false
 		}
 	} else if p.toClose {
 		p.close(context, PopupCloseReasonFuncCall)
@@ -500,7 +568,6 @@ func (p *popup) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds)
 				p.openingCount += popupSlowCount
 			}
 			p.openingCount = min(p.openingCount, popupMaxOpeningCount())
-			guigui.RequestRedraw(p)
 		}
 		if p.openingCount == popupMaxOpeningCount() {
 			p.showing = false
@@ -518,12 +585,13 @@ func (p *popup) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds)
 				p.openingCount -= popupSlowCount
 			}
 			p.openingCount = max(p.openingCount, 0)
-			guigui.RequestRedraw(p)
 		}
 		if p.openingCount == 0 {
 			// hiding/openingCount are in WriteStateKey, so the finish-of-hide
 			// rebuild is triggered automatically.
 			p.hiding = false
+			// The popup is now fully closed, so drop it from the open set.
+			delete(openPopups, p)
 			guigui.DispatchEvent(p, popupEventClose, p.closeReason)
 			p.closeReason = PopupCloseReasonNone
 			if p.openAfterClose {
@@ -531,8 +599,8 @@ func (p *popup) Tick(context *guigui.Context, widgetBounds *guigui.WidgetBounds)
 					p.contentPosition = p.nextContentPosition
 					p.hasNextContentPosition = false
 				}
-				p.SetOpen(true)
 				p.openAfterClose = false
+				p.SetOpen(true)
 			}
 		}
 	}
@@ -581,16 +649,12 @@ func (p *popupContentAndFrame) setStyle(style popupStyle) {
 	p.frame.setStyle(style)
 }
 
-func (p *popupContentAndFrame) setBackgroundSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	p.content.setBackgroundSemanticColor(semanticColor)
+func (p *popupContentAndFrame) setTintColor(tint color.Color) {
+	p.content.setTintColor(tint)
 }
 
 func (p *popupContentAndFrame) setDrawerEdge(edge DrawerEdge) {
 	p.frame.setDrawerEdge(edge)
-}
-
-func (p *popupContentAndFrame) hasContent() bool {
-	return p.content.hasContent()
 }
 
 func (p *popupContentAndFrame) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -609,9 +673,9 @@ func (p *popupContentAndFrame) Layout(context *guigui.Context, widgetBounds *gui
 type popupContent struct {
 	guigui.DefaultWidget
 
-	content                 guigui.Widget
-	style                   popupStyle
-	backgroundSemanticColor basicwidgetdraw.SemanticColor
+	content guigui.Widget
+	style   popupStyle
+	tint    color.Color
 }
 
 func (p *popupContent) setContent(widget guigui.Widget) {
@@ -622,12 +686,8 @@ func (p *popupContent) setStyle(style popupStyle) {
 	p.style = style
 }
 
-func (p *popupContent) setBackgroundSemanticColor(semanticColor basicwidgetdraw.SemanticColor) {
-	p.backgroundSemanticColor = semanticColor
-}
-
-func (p *popupContent) hasContent() bool {
-	return p.content != nil
+func (p *popupContent) setTintColor(tint color.Color) {
+	p.tint = tint
 }
 
 func (p *popupContent) Build(context *guigui.Context, adder *guigui.ChildAdder) error {
@@ -652,9 +712,9 @@ func (p *popupContent) HandlePointingInput(context *guigui.Context, widgetBounds
 
 func (p *popupContent) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
 	bounds := widgetBounds.Bounds()
-	clr := basicwidgetdraw.PopupBackgroundColorFromSemanticColor(context.ColorMode(), p.backgroundSemanticColor)
+	clr := draw.PopupBackgroundColorFromTint(context.ColorMode(), p.tint)
 	if p.style != popupStyleDrawer {
-		basicwidgetdraw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
+		draw.DrawRoundedRect(context, dst, bounds, clr, RoundedCornerRadius(context))
 	} else {
 		vector.FillRect(dst, float32(bounds.Min.X), float32(bounds.Min.Y), float32(bounds.Dx()), float32(bounds.Dy()), clr, false)
 	}
@@ -678,7 +738,7 @@ func (p *popupFrame) setDrawerEdge(edge DrawerEdge) {
 func (p *popupFrame) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
 	bounds := widgetBounds.Bounds()
 
-	clr1, clr2 := basicwidgetdraw.BorderColors(context.ColorMode(), basicwidgetdraw.RoundedRectBorderTypeOutset)
+	clr1, clr2 := draw.BorderColors(context.ColorMode(), draw.RoundedRectBorderTypeOutset)
 	if p.style == popupStyleDrawer {
 		u := UnitSize(context)
 		switch p.drawerEdge {
@@ -701,7 +761,7 @@ func (p *popupFrame) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBo
 		}
 	}
 	width := float32(1 * context.Scale())
-	basicwidgetdraw.DrawRoundedRectBorder(context, dst, bounds, clr1, clr2, RoundedCornerRadius(context), width, basicwidgetdraw.RoundedRectBorderTypeOutset)
+	draw.DrawRoundedRectBorder(context, dst, bounds, clr1, clr2, RoundedCornerRadius(context), width, draw.RoundedRectBorderTypeOutset)
 }
 
 type popupTransparentBackground struct {
@@ -744,12 +804,12 @@ type popupBlurredBackground struct {
 	openingRate float64
 }
 
+func (p *popupBlurredBackground) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
+	w.WriteFloat64(p.openingRate)
+}
+
 func (p *popupBlurredBackground) SetOpeningRate(rate float64) {
-	if p.openingRate == rate {
-		return
-	}
 	p.openingRate = rate
-	guigui.RequestRedraw(p)
 }
 
 func (p *popupBlurredBackground) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
@@ -778,25 +838,18 @@ type popupDarkBackground struct {
 	openingRate float64
 }
 
+func (p *popupDarkBackground) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
+	w.WriteFloat64(p.openingRate)
+}
+
 func (p *popupDarkBackground) SetOpeningRate(rate float64) {
-	if p.openingRate == rate {
-		return
-	}
 	p.openingRate = rate
-	guigui.RequestRedraw(p)
 }
 
 func (p *popupDarkBackground) Draw(context *guigui.Context, widgetBounds *guigui.WidgetBounds, dst *ebiten.Image) {
 	bounds := widgetBounds.Bounds()
 
-	colorMode := context.ColorMode()
-	var alpha float64
-	if colorMode == ebiten.ColorModeLight {
-		alpha = 0.25 * p.openingRate
-	} else {
-		alpha = 0.5 * p.openingRate
-	}
-	clr := draw.ScaleAlpha(draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0.1, 0), alpha)
+	clr := draw.PopupDarkBackgroundColor(context.ColorMode(), p.openingRate)
 	vector.FillRect(dst, float32(bounds.Min.X), float32(bounds.Min.Y), float32(bounds.Dx()), float32(bounds.Dy()), clr, false)
 }
 
@@ -809,15 +862,12 @@ type popupShadow struct {
 }
 
 func (p *popupShadow) SetOpeningRate(rate float64) {
-	if p.openingRate == rate {
-		return
-	}
 	p.openingRate = rate
-	guigui.RequestRedraw(p)
 }
 
-func (p *popupShadow) WriteStateKey(w *guigui.StateKeyWriter) {
+func (p *popupShadow) WriteStateKey(context *guigui.Context, w *guigui.StateKeyWriter) {
 	writeRectangle(w, p.contentBounds)
+	w.WriteFloat64(p.openingRate)
 }
 
 func (p *popupShadow) SetContentBounds(bounds image.Rectangle) {
@@ -835,7 +885,7 @@ func (p *popupShadow) Draw(context *guigui.Context, widgetBounds *guigui.WidgetB
 	bounds.Min.Y -= int(8 * context.Scale())
 	bounds.Max.Y += int(16 * context.Scale())
 	// TODO: When openingRate < 1, only the edges should be rendered.
-	clr := draw.Color2(context.ColorMode(), draw.SemanticColorBase, 0, 0)
+	clr := draw.ShadowColor(context.ColorMode())
 	alpha := 0.25
 	if p.style != popupStyleDrawer {
 		// As the popup itself is also transparent, the shadow should be more transparent.
