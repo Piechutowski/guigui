@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,75 +13,19 @@ import (
 	"time"
 
 	"github.com/Piechutowski/volt/assert"
+	"github.com/guigui-gui/guigui/internal/hardening/ledger"
 )
 
 const (
-	ledgerPath   = "ledger.md"
-	ledgerHeader = "| Name | State | Shows as | Class | Reach | Signature | Form | Needs | Upstream issue | Note |"
-	ledgerRule   = "|---|---|---|---|---|---|---|---|---|---|"
+	ledgerPath = "ledger.md"
 
-	ledgerBugCountMax   = 4096
 	reproBuildTimeout   = 15 * time.Minute
 	reproRunTimeout     = 3 * time.Minute
 	reproOutputBytesMax = 1 << 20
-	formProgram         = "program"
-	formTestPrefix      = "test "
-	needsNothing        = "-"
-	needsDisplay        = "display"
 	reproTestSuffix     = "_repro_test.go"
 	reproTestPattern    = "^TestRepro"
 	noTestsMarker       = "no tests to run"
 )
-
-const (
-	cellName = iota
-	cellState
-	cellShowsAs
-	cellClass
-	cellReach
-	cellSignature
-	cellForm
-	cellNeeds
-	cellIssue
-	cellNote
-
-	ledgerCellCount
-)
-
-var classNames = [...]string{"bug", "robustness"}
-
-var reachNames = [...]string{"every app", "some apps", "contrived"}
-
-type bugState uint8
-
-const (
-	bugStateReproduced bugState = iota
-	bugStateFiled
-	bugStateAccepted
-	bugStateSolved
-	bugStateRejected
-
-	bugStateCount
-)
-
-var bugStateNames = [bugStateCount]string{"reproduced", "filed", "accepted", "solved", "rejected"}
-
-type bug struct {
-	name             string
-	state            bugState
-	showsAs          string
-	class            string
-	reach            string
-	signature        string
-	packageDirectory string
-	needsDisplay     bool
-	issue            string
-	note             string
-}
-
-func (entry bug) isTest() bool {
-	return entry.packageDirectory != ""
-}
 
 type outcome uint8
 
@@ -92,153 +35,18 @@ const (
 	outcomeUnrelated
 )
 
-func bugStateParse(text string) (bugState, bool) {
-	index := slices.Index(bugStateNames[:], text)
-	if index >= 0 {
-		return bugState(index), true
-	} else {
-		return 0, false
-	}
-}
-
-func (state bugState) unsolved() bool {
-	assert.That(state < bugStateCount, "state must be a known state") // not checked
-	switch state {
-	case bugStateReproduced, bugStateFiled, bugStateAccepted:
-		return true
-	case bugStateSolved, bugStateRejected:
-		return false
-	}
-	assert.Fail("unknown state %d", state) // not checked
-	return false
-}
-
 // not checked
-func bugNameValid(name string) bool {
-	if name == "" {
-		return false
-	}
-	for index, letter := range name {
-		lower := letter >= 'a' && letter <= 'z'
-		digit := letter >= '0' && letter <= '9'
-		if index == 0 && !lower {
-			return false
-		}
-		if !lower && !digit && letter != '_' {
-			return false
-		}
-	}
-	return true
-}
-
-// not checked
-func formParse(text string) (string, bool) {
-	if text == formProgram {
-		return "", true
-	}
-	directory, found := strings.CutPrefix(text, formTestPrefix)
-	if !found || directory == "" {
-		return "", false
-	}
-	if !filepath.IsLocal(directory) || filepath.Clean(directory) != directory {
-		return "", false
-	}
-	return directory, true
-}
-
-// not checked
-func ledgerRowParse(row string) (bug, error) {
-	if !strings.HasPrefix(row, "| ") || !strings.HasSuffix(row, " |") {
-		return bug{}, fmt.Errorf("row is not a table row: %q", row)
-	}
-	cells := strings.Split(row[2:len(row)-2], " | ")
-	if len(cells) != ledgerCellCount {
-		return bug{}, fmt.Errorf("row has %d cells, want %d: %q", len(cells), ledgerCellCount, row)
-	}
-	state, ok := bugStateParse(cells[cellState])
-	if !ok {
-		return bug{}, fmt.Errorf("unknown state %q in row %q", cells[cellState], row)
-	}
-	packageDirectory, ok := formParse(cells[cellForm])
-	if !ok {
-		return bug{}, fmt.Errorf("form %q in row %q is neither %q nor %q and a package directory",
-			cells[cellForm], row, formProgram, formTestPrefix)
-	}
-	parsed := bug{
-		name:             cells[cellName],
-		state:            state,
-		showsAs:          cells[cellShowsAs],
-		class:            cells[cellClass],
-		reach:            cells[cellReach],
-		signature:        cells[cellSignature],
-		packageDirectory: packageDirectory,
-		needsDisplay:     cells[cellNeeds] == needsDisplay,
-		issue:            cells[cellIssue],
-		note:             cells[cellNote],
-	}
-	if !bugNameValid(parsed.name) {
-		return bug{}, fmt.Errorf("name %q is not lowercase snake case", parsed.name)
-	}
-	if !slices.Contains(classNames[:], parsed.class) {
-		return bug{}, fmt.Errorf("bug %s has class %q, want one of %q", parsed.name, parsed.class, classNames)
-	}
-	if !slices.Contains(reachNames[:], parsed.reach) {
-		return bug{}, fmt.Errorf("bug %s has reach %q, want one of %q", parsed.name, parsed.reach, reachNames)
-	}
-	if cells[cellNeeds] != needsNothing && cells[cellNeeds] != needsDisplay {
-		return bug{}, fmt.Errorf("bug %s needs %q, want %q or %q",
-			parsed.name, cells[cellNeeds], needsNothing, needsDisplay)
-	}
-	if parsed.state.unsolved() && (parsed.signature == "" || parsed.signature == "-") {
-		return bug{}, fmt.Errorf("bug %s is unsolved and has no signature", parsed.name)
-	}
-	return parsed, nil
-}
-
-// not checked
-func ledgerParse(text string) ([]bug, error) {
-	lines := strings.Split(text, "\n")
-	headerIndex := slices.Index(lines, ledgerHeader)
-	if headerIndex < 0 {
-		return nil, errors.New("ledger has no table header")
-	}
-	if headerIndex+1 >= len(lines) || lines[headerIndex+1] != ledgerRule {
-		return nil, errors.New("ledger header is not followed by its rule")
-	}
-	var bugs []bug
-	names := map[string]struct{}{}
-	for _, row := range lines[headerIndex+2:] {
-		if row == "" {
-			break
-		}
-		if len(bugs) >= ledgerBugCountMax {
-			return nil, fmt.Errorf("ledger holds more than %d bugs", ledgerBugCountMax)
-		}
-		parsed, err := ledgerRowParse(row)
-		if err != nil {
-			return nil, err
-		}
-		if _, seen := names[parsed.name]; seen {
-			return nil, fmt.Errorf("bug %s is in the ledger twice", parsed.name)
-		}
-		names[parsed.name] = struct{}{}
-		bugs = append(bugs, parsed)
-	}
-	return bugs, nil
-}
-
-// not checked
-func directoriesCheck(bugs []bug, directories []string) []string {
+func directoriesCheck(bugs []ledger.Bug, directories []string) []string {
 	var problems []string
-	listed := map[string]bugState{}
+	listed := map[string]ledger.State{}
 	for _, entry := range bugs {
-		listed[entry.name] = entry.state
-		present := slices.Contains(directories, entry.name)
-		if entry.state.unsolved() && !present {
-			problems = append(problems, "unsolved bug "+entry.name+" has no directory")
+		listed[entry.Name] = entry.State
+		present := slices.Contains(directories, entry.Name)
+		if entry.State.Unsolved() && !present {
+			problems = append(problems, "unsolved bug "+entry.Name+" has no directory")
 		}
-		if !entry.state.unsolved() && present {
-			problems = append(problems, bugStateNames[entry.state]+" bug "+entry.name+" still has a directory")
+		if !entry.State.Unsolved() && present {
+			problems = append(problems, entry.State.String()+" bug "+entry.Name+" still has a directory")
 		}
 	}
 	for _, directory := range directories {
@@ -268,13 +76,13 @@ func readmeHolds(readme string, source string) bool {
 	return trimmed != "" && strings.Contains(readme, trimmed)
 }
 
-func ledgerRead(t *testing.T) []bug {
+func ledgerRead(t *testing.T) []ledger.Bug {
 	t.Helper()
 	text, err := os.ReadFile(ledgerPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bugs, err := ledgerParse(string(text))
+	bugs, err := ledger.Parse(string(text))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,19 +170,19 @@ func commandRun(options commandOptions) (int, string) {
 	return -1, string(output.data) + "\n" + err.Error()
 }
 
-func overlayEncode(forkRoot string, entry bug, testFiles []string) ([]byte, error) {
-	assert.That(entry.isTest(), "entry must be a test reproduction")        // not checked
+func overlayEncode(forkRoot string, entry ledger.Bug, testFiles []string) ([]byte, error) {
+	assert.That(entry.IsTest(), "entry must be a test reproduction")        // not checked
 	assert.That(len(testFiles) > 0, "a test reproduction must have a file") // not checked
 
 	replace := map[string]string{}
 	for _, testFile := range testFiles {
-		target := filepath.Join(forkRoot, entry.packageDirectory, "zz_"+filepath.Base(testFile))
+		target := filepath.Join(forkRoot, entry.PackageDirectory, "zz_"+filepath.Base(testFile))
 		replace[target] = testFile
 	}
 	return json.Marshal(map[string]map[string]string{"Replace": replace})
 }
 
-func testRun(t *testing.T, forkRoot string, entry bug, reproDirectory string) (int, string) {
+func testRun(t *testing.T, forkRoot string, entry ledger.Bug, reproDirectory string) (int, string) {
 	t.Helper()
 	testFiles, err := filepath.Glob(filepath.Join(reproDirectory, "*"+reproTestSuffix))
 	if err != nil {
@@ -397,7 +205,7 @@ func testRun(t *testing.T, forkRoot string, entry bug, reproDirectory string) (i
 		timeout:   reproBuildTimeout,
 		program: []string{
 			"go", "test", "-overlay", overlayPath, "-run", reproTestPattern, "-count=1",
-			"./" + filepath.ToSlash(entry.packageDirectory) + "/",
+			"./" + filepath.ToSlash(entry.PackageDirectory) + "/",
 		},
 	})
 	if strings.Contains(output, noTestsMarker) {
@@ -444,94 +252,6 @@ func reproBuild(t *testing.T, forkRoot string, reproDirectory string) (string, s
 	return binary, workFile
 }
 
-func rowValid() [ledgerCellCount]string {
-	var cells [ledgerCellCount]string
-	cells[cellName] = "a"
-	cells[cellState] = "reproduced"
-	cells[cellShowsAs] = "panic"
-	cells[cellClass] = "bug"
-	cells[cellReach] = "some apps"
-	cells[cellSignature] = "x"
-	cells[cellForm] = formProgram
-	cells[cellNeeds] = needsNothing
-	cells[cellIssue] = "-"
-	cells[cellNote] = "-"
-	return cells
-}
-
-func rowBuild(cells [ledgerCellCount]string) string {
-	return "| " + strings.Join(cells[:], " | ") + " |\n"
-}
-
-// not checked
-func TestLedgerParseAcceptsAWellFormedLedger(t *testing.T) {
-	first := rowValid()
-	first[cellName], first[cellSignature] = "first_bug", "divide by zero"
-	second := rowValid()
-	second[cellName], second[cellState], second[cellSignature] = "second_bug", "solved", "-"
-	second[cellForm], second[cellNeeds] = "test basicwidget/internal/chunk", "display"
-	second[cellIssue], second[cellNote] = "https://example.org/1", "fixed"
-	text := "# Ledger\n\n" + ledgerHeader + "\n" + ledgerRule + "\n" +
-		rowBuild(first) + rowBuild(second) + "\ntrailing text\n"
-	bugs, err := ledgerParse(text)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(bugs) != 2 {
-		t.Fatalf("got %d bugs, want 2", len(bugs))
-	}
-	if bugs[0].name != "first_bug" || bugs[0].state != bugStateReproduced || bugs[0].needsDisplay || bugs[0].isTest() {
-		t.Fatalf("first bug parsed as %+v", bugs[0])
-	}
-	if bugs[1].state != bugStateSolved || !bugs[1].needsDisplay || bugs[1].note != "fixed" {
-		t.Fatalf("second bug parsed as %+v", bugs[1])
-	}
-	if bugs[1].packageDirectory != "basicwidget/internal/chunk" {
-		t.Fatalf("second bug has package directory %q", bugs[1].packageDirectory)
-	}
-}
-
-// not checked
-func TestLedgerParseRejectsMalformedLedgers(t *testing.T) {
-	head := ledgerHeader + "\n" + ledgerRule + "\n"
-	row := rowBuild(rowValid())
-	if bugs, err := ledgerParse(head + row); err != nil || len(bugs) != 1 {
-		t.Fatalf("the row the cases are built from must parse: %d bugs, %v", len(bugs), err)
-	}
-	changed := func(cell int, value string) string {
-		cells := rowValid()
-		cells[cell] = value
-		return head + rowBuild(cells)
-	}
-	cases := map[string]string{
-		"no header":                  row,
-		"header without rule":        ledgerHeader + "\n" + row,
-		"too few cells":              head + strings.TrimSuffix(row, " - |\n") + "\n",
-		"too many cells":             head + strings.TrimSuffix(row, "\n") + " - |\n",
-		"unknown state":              changed(cellState, "open"),
-		"name with a capital":        changed(cellName, "Abc"),
-		"name starting with a digit": changed(cellName, "1abc"),
-		"empty name":                 changed(cellName, ""),
-		"unknown class":              changed(cellClass, "feature"),
-		"unknown reach":              changed(cellReach, "nobody"),
-		"unknown form":               changed(cellForm, "script"),
-		"test form without package":  changed(cellForm, "test"),
-		"test form leaving the tree": changed(cellForm, "test ../other"),
-		"test form with a root path": changed(cellForm, "test /etc"),
-		"unknown need":               changed(cellNeeds, "gpu"),
-		"unsolved without signature": changed(cellSignature, "-"),
-		"duplicate name":             head + row + row,
-		"row that is not a row":      head + strings.TrimPrefix(row, "| "),
-	}
-	for name, text := range cases {
-		t.Run(name, func(t *testing.T) {
-			if bugs, err := ledgerParse(text); err == nil {
-				t.Fatalf("parsed %d bugs, want an error", len(bugs))
-			}
-		})
-	}
-}
-
 // not checked
 func TestOutcomeJudgeTellsTheThreeOutcomesApart(t *testing.T) {
 	cases := []struct {
@@ -557,11 +277,11 @@ func TestOutcomeJudgeTellsTheThreeOutcomesApart(t *testing.T) {
 
 // not checked
 func TestDirectoriesCheckFindsEveryDisagreement(t *testing.T) {
-	bugs := []bug{
-		{name: "open_with_directory", state: bugStateReproduced},
-		{name: "open_without_directory", state: bugStateFiled},
-		{name: "solved_with_directory", state: bugStateSolved},
-		{name: "rejected_without_directory", state: bugStateRejected},
+	bugs := []ledger.Bug{
+		{Name: "open_with_directory", State: ledger.StateReproduced},
+		{Name: "open_without_directory", State: ledger.StateFiled},
+		{Name: "solved_with_directory", State: ledger.StateSolved},
+		{Name: "rejected_without_directory", State: ledger.StateRejected},
 	}
 	directories := []string{"open_with_directory", "solved_with_directory", "stray"}
 	want := []string{
@@ -601,17 +321,17 @@ func TestLedgerAgreesWithTheDirectories(t *testing.T) {
 // not checked
 func TestEveryBugPageHoldsItsProgram(t *testing.T) {
 	for _, entry := range ledgerRead(t) {
-		if !entry.state.unsolved() {
+		if !entry.State.Unsolved() {
 			continue
 		}
-		t.Run(entry.name, func(t *testing.T) {
-			readme, err := os.ReadFile(filepath.Join(entry.name, "README.md"))
+		t.Run(entry.Name, func(t *testing.T) {
+			readme, err := os.ReadFile(filepath.Join(entry.Name, "README.md"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			sources := sourcesRead(t, filepath.Join(entry.name, "repro"))
-			_, hasMain := sources[filepath.Join(entry.name, "repro", "main.go")]
-			if !entry.isTest() && !hasMain {
+			sources := sourcesRead(t, filepath.Join(entry.Name, "repro"))
+			_, hasMain := sources[filepath.Join(entry.Name, "repro", "main.go")]
+			if !entry.IsTest() && !hasMain {
 				t.Fatal("the reproduction has no main.go")
 			}
 			if len(sources) == 0 {
@@ -633,30 +353,30 @@ func TestUnsolvedBugsStillReproduce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range ledgerRead(t) {
-		if !entry.state.unsolved() {
+		if !entry.State.Unsolved() {
 			continue
 		}
-		t.Run(entry.name, func(t *testing.T) {
-			if entry.needsDisplay && os.Getenv("DISPLAY") == "" {
+		t.Run(entry.Name, func(t *testing.T) {
+			if entry.NeedsDisplay && os.Getenv("DISPLAY") == "" {
 				t.Fatal("this reproduction opens a window: run the tests under a display")
 			}
-			reproDirectory, err := filepath.Abs(filepath.Join(entry.name, "repro"))
+			reproDirectory, err := filepath.Abs(filepath.Join(entry.Name, "repro"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			var exitCode int
 			var output string
-			if entry.isTest() {
+			if entry.IsTest() {
 				exitCode, output = testRun(t, forkRoot, entry, reproDirectory)
 			} else {
 				exitCode, output = programRun(t, forkRoot, reproDirectory)
 			}
-			switch outcomeJudge(exitCode, output, entry.signature) {
+			switch outcomeJudge(exitCode, output, entry.Signature) {
 			case outcomeReproduced:
 			case outcomeGone:
 				t.Fatalf("the bug no longer reproduces: move it to solved and add its regression test\n%s", output)
 			case outcomeUnrelated:
-				t.Fatalf("exit status %d without the signature %q:\n%s", exitCode, entry.signature, output)
+				t.Fatalf("exit status %d without the signature %q:\n%s", exitCode, entry.Signature, output)
 			}
 		})
 	}

@@ -14,8 +14,9 @@ its direction.
 ## What should happen
 
 `Measure` should return a size. The same layout does not panic when it
-is laid out, or measured with a fixed size along its direction: there
-the zero weight is tolerated and the item gets no share of the space.
+is laid out, or measured with a fixed size along its direction that
+leaves room after the padding: there the zero weight is tolerated and
+the item gets no share of the space.
 So a weight of zero is either valid everywhere, or `FlexibleSize`
 should reject it where it is made, with a message that names the
 mistake.
@@ -46,7 +47,8 @@ func main() {
 }
 ```
 
-Output:
+Output, with the argument values, the code offsets and the directories
+of the file names left out:
 
 ```text
 panic: runtime error: integer divide by zero
@@ -58,6 +60,7 @@ github.com/guigui-gui/guigui.LinearLayout.Measure(...)
 	layout.go:308
 main.main()
 	main.go:15
+exit status 2
 ```
 
 The context is `nil` only to keep the program short: the item has no
@@ -67,10 +70,13 @@ panic happens inside a running app, when a widget's `Measure` calls
 
 ## Why it happens
 
-`appendSizesInPixels` has two paths for flexible items. When the size
-along the direction is known, it sums the weights into `denom` and only
-divides if `denom > 0` (`layout.go:245`). When the size is not known,
-it rounds each item's default size up to a multiple of its weight, and
+`Measure` passes the size that the constraints fix along the direction,
+less the padding and never below zero, or zero when they fix none
+(`layout.go:308`). `appendSizesInPixels` has two paths for flexible
+items. When that size is positive, or when the layout is laid out, it
+sums the weights into `denom` and only divides if `denom > 0`
+(`layout.go:246`). When `Measure` passes zero (`layout.go:208`), it
+rounds each item's default size up to a multiple of its weight, and
 divides by the weight without checking it (`layout.go:226`):
 
 ```go

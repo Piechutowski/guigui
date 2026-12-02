@@ -17,8 +17,9 @@ Done in the commit that lands it.
 | 2026-12-01 | The bug ledger and its test | [`../bugs/ledger.md`](../bugs/ledger.md) and `bugs/ledger_test.go`, which runs every reproduction against the tree as it stands. It was made to fail in each direction before it was trusted: a wrong signature, a bug that is gone, a directory the ledger does not know, a page that differs from its code, and a test that does not run. It added the fork's first dependency, `github.com/Piechutowski/volt`. |
 
 The fork still holds no assertion, analyzer or simulator, and Guigui's
-own code is unchanged. The only Go the fork has added is the ledger
-test.
+own code is unchanged. The Go the fork has added is the ledger and
+leads tooling under `internal/hardening/`, the ledger test, the
+reproductions in `bugs/`, and one fuzz test beside the piece table.
 
 ## Next
 
@@ -26,10 +27,17 @@ In this order. Each step says what done means.
 
 ### Leads into reproductions
 
-In progress. The survey left a list of places that look wrong. This
-step finds out which of them are bugs. It comes first because it gives
-the maintainer the first issues to file, and because it builds the
-`bugs/` layout on real cases instead of imagined ones. The first one,
+In progress. The high-confidence leads are done: of the 24, 16 are bugs
+with a page and a reproduction in `bugs/`, and 8 are notes, true but
+not a defect at run time, such as a test that cannot fail.
+[`../bugs/README.md`](../bugs/README.md) lists the bugs, the worst
+first. The medium ones are being worked through now, and the low ones
+have not been started.
+
+The survey left a list of places that look wrong. This step finds out
+which of them are bugs. It comes first because it gives the maintainer
+the first issues to file, and because it builds the `bugs/` layout on
+real cases instead of imagined ones. The first one,
 `linear_layout_measure_flexible_zero`, was done by hand to settle the
 layout.
 
@@ -84,7 +92,10 @@ failing seed, since the fork does not fix bugs and the bar must pass.
 So the target steps around it, and says so by naming the bug through a
 constant in `internal/hardening/knownbugs`. When the bug is solved the
 constant is deleted, the code that stepped around it no longer
-compiles, and the full check comes back.
+compiles, and the full check comes back. Both failures are in `bugs/`
+now. The redo one, `piece_table_redo_selection_past_end`, is shown only
+inside the piece table so far: no run has yet driven a text input
+through an input method to that state.
 
 ### The simulator, first version
 

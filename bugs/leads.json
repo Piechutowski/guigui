@@ -8,8 +8,8 @@
   "line": 414,
   "kind": "unbounded-loop",
   "scenario": "A slider with SetStep(1) and a range such as 0..1e9 (or int64 limits) iterates once per snap value on every redraw, each iteration allocating big.Int/big.Rat and stroking two lines; the frame effectively hangs.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "slider_draw_tick_per_step_hang",
   "reason": ""
  },
  {
@@ -21,8 +21,8 @@
   "line": 93,
   "kind": "division-by-zero-nan",
   "scenario": "ebiten.SetTPS(ebiten.SyncWithFPS) makes TPS() return -1, so TPS()/12 == 0 and rate = 1 - 0/0 = NaN; the NaN flows into MixColors and int(NaN) for the thumb x position.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "toggle_draw_panic_tps_below_twelve",
   "reason": ""
  },
  {
@@ -34,8 +34,8 @@
   "line": 218,
   "kind": "wrong-result",
   "scenario": "appendItemBounds appends image.Rectangle{} for omitted (invisible) items (line 81); Measure then returns last.Max - first.Min, which is the zero point if the final item is hidden, so the form collapses.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "form_measure_trailing_hidden_item_zero",
   "reason": ""
  },
  {
@@ -60,8 +60,8 @@
   "line": 68,
   "kind": "off-by-origin",
   "scenario": "Passing an image whose Bounds().Min is not (0,0) (for example a SubImage) reads img.At(i, j) outside or offset from the real pixels while the result keeps Rect: bounds, producing a blank or shifted icon.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "create_monochrome_image_bounds_origin",
   "reason": ""
  },
  {
@@ -346,8 +346,8 @@
   "line": 403,
   "kind": "nan",
   "scenario": "Go's min/max return NaN for a NaN argument, so transparency becomes NaN. widgetInternalStateKey is compared with != (app.go:709 and 735) and NaN never equals itself, so the widget is flagged for redraw at every build and for rebuild at every state-key check, giving up to 4 builds per tick forever.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "set_opacity_nan_rebuilds_every_tick",
   "reason": ""
  },
  {
@@ -385,9 +385,9 @@
   "line": 434,
   "kind": "doc-mismatch",
   "scenario": "The comments say descendants of a passthrough widget still receive input, but isPassthrough inherits from the parent (widgetstate.go:263) and doHandleInputWidget returns before visiting children (app.go:813). basicwidget relies on the inherited behaviour, so tests must pin the code, not the comment.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as written, but it is a stale comment, not a runtime defect, so I wrote no program and ran nothing; the finding rests on reading the code only. The inherited behaviour is the intended one, and the comment is the part that is wrong. Evidence: (1) basicwidget.Popup sets passthrough on the outer Popup only (basicwidget/popup.go:159) and relies on it to silence the inner popup, which sits in another layer, and all of the popup's content while closing; popup.go:529-531 and 608-612 and list.go:2016-2017 describe this. (2) example/richtexteditor/palette.go:55 marks button content passthrough so the button takes the click. (3) Upstream's own skills/using-guigui/SKILL.md:802-805 says \"the decorative subtree stops receiving input\", and line 921-922 repeats it. (4) widgetstate.go:23 tags the flag \"For hit testing\"."
  },
  {
   "id": "core-loop-11",
@@ -606,8 +606,8 @@
   "line": 226,
   "kind": "division by zero",
   "scenario": "LinearLayout{Items: {{Size: FlexibleSize(0)}}}.Measure(ctx, Constraints{}) (or any fixed along size \u003c= padding) reaches (size+value-1)/value with value == 0 and panics. FlexibleSize (line 50) does not validate its argument.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "linear_layout_measure_flexible_zero",
   "reason": ""
  },
  {
@@ -697,8 +697,8 @@
   "line": 345,
   "kind": "performance blowup",
   "scenario": "A default-size nested Layout item is measured once in appendSizesInPixels (line 220 via 175-183) and again in the across loop (lines 345-353) unless the across dimension is fixed; d levels of same-direction nesting give up to 2^d leaf Measure calls per top-level Measure.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "linear_layout_measure_nested_exponential",
   "reason": ""
  },
  {
@@ -775,8 +775,8 @@
   "line": 521,
   "kind": "stale global state",
   "scenario": "SetOpen(true) inserts into openPopups; SetOpen(false) before Tick makes Tick call close(), which returns at openingCount == 0 without deleting. This happens when the cursor leaves a TooltipArea on the tick after its delay elapsed (TooltipArea.Tick runs before the child popup's Tick). The stale entry makes the next real open skip the lastNonSubordinatePopupOpenTick update (line 472) and lets line 481 set a closeReason that is never reset.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "popup_cancelled_open_stays_in_open_popups",
   "reason": ""
  },
  {
@@ -905,9 +905,9 @@
   "line": 158,
   "kind": "determinism hazard",
   "scenario": "onceDraw is set only in Draw and gates whether SetExpanded starts an animation (line 66). A headless or deterministic simulator that skips Draw, or a widget toggled before its first draw, gets a different count and Measure sequence than a drawn one.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead's fact is true, but it is deliberate upstream design, not a runtime defect, so I wrote no reproduction and no page. What I ran: a probe (not a reproduction) at /tmp/claude-0/-home-user-guigui/ea22a90f-43be-59a4-a9bf-c1b55faa414d/scratchpad/stage/overlays-13/probe/main.go, against plain upstream at 00a8a2c3be0a, three times under xvfb with identical output. Two Expanders with a 120 pixel content widget. The one toggled on tick 1, before any Draw, measures 144 at once. The one toggled on tick 10, after Draws, measures 24, 64, 104, then 144. Both end at 144 and stay there. Why it is not a defect: 1. It is an intended idiom. basicwidget/list.go:973 carries the comment \"onceDraw prevents animation on the very first render\", and the same gate is in toggle.go:50, list.go:1628, panel.go:209 and 222, scroll.go:254, virtualscrollpanel.go:208 and 951."
  },
  {
   "id": "overlays-14",
@@ -957,8 +957,8 @@
   "line": 97,
   "kind": "stale-or-lost-state",
   "scenario": "On android/ios/other (clipboard_others.go:8) and on Linux when XOpenDisplay fails (clipboard_x11.go:449), readContents returns empty Contents with a nil error, so readToCache overwrites what Write cached; an in-app copy can only be pasted for at most about one second.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "clipboard_write_erased_without_backend",
   "reason": ""
  },
  {
@@ -1243,8 +1243,8 @@
   "line": 247,
   "kind": "lost update / zero-length animation",
   "scenario": "With ebiten.SetTPS(ebiten.SyncWithFPS) (TPS() == -1) or any TPS \u003c 10, scrollAnimMaxCount() is 0, so SetScrollOffset sets animCount = 0 after clearing the pending change and the offset never moves once the panel has drawn. virtualScrollPanel.setTopItem (virtualscrollpanel.go:244) does the same, so EnsureRectangleVisible, list jump and keyboard ensure-visible become no-ops.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "set_scroll_offset_ignored_when_tps_below_ten",
   "reason": ""
  },
  {
@@ -1464,8 +1464,8 @@
   "line": 417,
   "kind": "unchecked index",
   "scenario": "List.ID(index) and List.SetItemString(str, index) (line 577) and Table.ID(index) (table.go:263) index slices directly, unlike ItemByIndex which returns ok=false. Any index outside [0, ItemCount()) is a runtime panic.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "list_id_index_out_of_range",
   "reason": ""
  },
  {
@@ -1477,9 +1477,9 @@
   "line": 623,
   "kind": "test-cannot-fail",
   "scenario": "params (line 623) and noLineOffsets (line 629) are built identically, both without PrecomputedLineByteOffsets, so got and want come from the same code path. The test can only fail on a panic or non-determinism.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as written, but it is a weak test, not a runtime defect of the library, so per the brief no program was written and the stage directory /tmp/claude-0/-home-user-guigui/ea22a90f-43be-59a4-a9bf-c1b55faa414d/scratchpad/stage/tests-and-examples-01 holds no README.md or repro/. I read the test and the code it calls: the two TextLayoutParams values are identical (RenderingTextRange, RenderingTextLength, Width, Style, nothing else), both go down the same nil-offsets fallback in TextPositionFromIndex, and that fallback has no hidden state, so the comparison is a call against itself. What the test does still guard is that a nil PrecomputedLineByteOffsets does not panic."
  },
  {
   "id": "tests-and-examples-02",
@@ -1490,9 +1490,9 @@
   "line": 33,
   "kind": "platform-gated-tests",
   "scenario": "The only clipboard tests and their export file carry the _windows suffix, so go test on Linux and macOS runs zero tests for clipboard. The fork's Linux verification bar never exercises encodeCFHTML or decodeCFHTML.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as stated, and I confirmed it by running the go tool in the upstream clone (read only, nothing written to the tree): on linux and on darwin the package has TestGoFiles=[] and XTestGoFiles=[], and `go test -count=1 ./clipboard/` on Linux prints \"[no test files]\" with exit status 0. On GOOS=windows the same listing shows export_windows_test.go and cfhtml_windows_test.go. But this is a gap in test coverage, not a runtime defect of the library, so per the brief the verdict is not_a_defect and no program was written."
  },
  {
   "id": "tests-and-examples-03",
@@ -1503,9 +1503,9 @@
   "line": 70,
   "kind": "nil-dereference",
   "scenario": "Tests use `var context guigui.Context` (app == nil). Any new test whose widget reaches context.Scale(), DeviceScale() or AppBounds(), as a real widget Measure or Build may, dereferences a nil app pointer.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The statement in the lead is true, but it is not a defect of the library at run time. It is a note about test support. I decided this by reading the code. I ran nothing and wrote no program, as the brief asks for this verdict. The stage directory exists and is empty. What I checked: 1. A zero Context does have a nil app, and the methods listed under mechanism dereference it with no guard. No `app == nil` check exists anywhere in the library. 2. No app can meet it. A search of all non-test Go code finds exactly one Context value, the field `app.context` at app.go:73. `RunWithCustomFunc` sets its app pointer at app.go:220 before the game function is called, and every Build, Layout, Measure, Tick, Draw and input callback is given `\u0026a.context`. No user code runs between the start of `Run` and that line. 3. The public API offers no way to obtain a Context other than these callbacks."
  },
  {
   "id": "tests-and-examples-04",
@@ -1542,9 +1542,9 @@
   "line": 124,
   "kind": "logic",
   "scenario": "Press 1, ÷, 0, =, ±: the negate case only checks display != \"0\", so \"Error\" becomes \"-Error\". calc_test.go has no case that presses a key after an error.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true, and I confirmed it by running, but it is a defect of an example app and not of the library, which the brief and the note section of bugs/leads.md both place under \"note\" (not a defect of the library at run time: a weak or missing test, a comment, an example). No Guigui API misbehaves: the wrong string is produced entirely by the example's own model in example/calc/internal/calc/calc.go:124, and the missing test case is in the example's calc_test.go. No app built on Guigui can hit it. So I wrote no README.md and no repro/ directory. What I ran, so the claim is not only from reading: a throwaway check, one external test in package calc_test that presses 1, divide, 0, equals, checks the display is \"Error\" (it is), presses plus-minus and checks again."
  },
  {
   "id": "tests-and-examples-07",
@@ -1568,9 +1568,9 @@
   "line": 38,
   "kind": "duplicate-test-case",
   "scenario": "The case at lines 38-45 is byte-for-byte the case at lines 30-37 (same text, start 7, end 13), so one intended variant, likely a selection spanning the line break, is not tested.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as stated: lines 38-45 of basicwidget/internal/textwidget/linebreak_test.go repeat lines 30-37 byte for byte (I confirmed the file is identical in the fork and in the upstream clone, and the verbose run shows the repeated subtest as \"Hello,\\nWorld!\"#01). But this is a weak test, not a runtime defect of the library, so under the brief it is not_a_defect and I wrote no program and no page. I checked that the duplicate does not hide a real fault: I read replaceNewLinesWithSpace (linebreak.go:21-54) and textutil.FirstLineBreakPositionAndLen (textutil.go:532 onward) in full and traced by hand the untested variants, a selection that starts before and ends after the break, for \"\\n\", \"\\r\\n\" and U+2028. Each gives the correct remapped offsets. That check is a hand trace, not an executed test; the only thing I ran was the existing upstream test, once, which passes."
  },
  {
   "id": "tests-and-examples-09",
@@ -1672,9 +1672,9 @@
   "line": 107,
   "kind": "nondeterminism",
   "scenario": "Item heights come from math/rand/v2 rand.IntN with no seed, called in main before Run and on button presses. Two runs of the same input script give different layouts and frame digests.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead's facts are true, by reading only: I ran nothing and wrote no program, as the brief asks for this verdict. The file is byte-identical to upstream 00a8a2c3be0a. The example picks item heights with the unseeded global source of math/rand/v2, at startup (main.go:200 calling line 107) and on each button press (lines 130 and 138 calling lines 107 and 116), and math/rand/v2 offers no way to seed that global source, so two processes given the same input script will lay out the list differently. But this is a deliberate choice of a demo program (\"Randomize Heights\" is its feature), not a runtime defect of the library: Guigui does what the example asks, correctly, with whatever heights it is given. There is nothing to file upstream as a bug."
  },
  {
   "id": "text-engine-01",
@@ -1685,8 +1685,8 @@
   "line": 295,
   "kind": "index out of range panic",
   "scenario": "Reset(\"\") or ReadFrom(empty reader) leaves a zero-length piece {0,0} (line 376) that doReplace skips and keeps (line 413); then Replace(\"a\",0,0) and FindLineBounds(1,1) step back into it with bi = -1 and read p.table[0-1] at line 267. Reachable through textStore.ReadTextFrom plus lineAroundSelection when the first line has no break before the caret; existing tests only use the zero-value table.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "piece_table_find_line_bounds_empty_piece",
   "reason": ""
  },
  {
@@ -1711,8 +1711,8 @@
   "line": 381,
   "kind": "reachable panic on public input",
   "scenario": "NewFamily(nil, \u0026FamilyOptions{DisableFallback: true}) (public NewFontFamily forwards it) leaves tmpFaceSourceEntries empty, text.NewMultiFace returns 'no faces are given' and resolveFace panics.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "font_family_empty_no_fallback_panic",
   "reason": ""
  },
  {
@@ -1906,8 +1906,8 @@
   "line": 639,
   "kind": "wrong-offset",
   "scenario": "replaceNewLinesWithSpace treats start/end as offsets into its text argument (linebreak_test.go confirms), but replaceTextAt passes the document range. Single-line value \"0123456789\", caret at 10, paste \"a\\r\\nb\": the caret is remapped to 9 and the result is \"012345678a b9\"; each CRLF, NEL, LS or PS shifts by len-1 and can land mid-rune.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "text_single_line_replace_line_break_shifts_range",
   "reason": ""
  },
  {
@@ -1919,8 +1919,8 @@
   "line": 74,
   "kind": "unbounded-loop",
   "scenario": "For invalid UTF-8, textutil.PrevPositionOnGraphemes returns position unchanged and FindWordBoundaries returns (idx, idx), so 'position = prev' makes no progress and the loop has no guard (nextWordEnd and nextWordStart have one). Load \"caf\\xe9 latte\" via ReadValueFrom or SetValue, put the caret in that line, press Ctrl+Left (Alt+Left on macOS, Alt+B in Emacs mode): the app hangs.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "text_prev_word_start_hangs_on_invalid_utf8",
   "reason": ""
  },
  {
@@ -1932,8 +1932,8 @@
   "line": 166,
   "kind": "stale-cache",
   "scenario": "applyReplaceToLineByteOffsets only checks LineCount() \u003e 0. After any generation bump with no ensureLineByteOffsets in between (ForceSetValue, Undo, an IME commit over a selection), a following replaceTextAt edits stale offsets and marks them valid. Example: once drawn, ForceSetValue(\"one\\ntwo\\nthree\") then ReplaceValueAtSelection(\"!\") in the same handler leaves LineCount() at the old value.",
-  "state": "open",
-  "bug": "",
+  "state": "reproduced",
+  "bug": "text_line_count_stale_after_set_then_replace",
   "reason": ""
  },
  {

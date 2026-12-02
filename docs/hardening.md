@@ -46,7 +46,7 @@ Everything the fork adds has a place that says what it is.
 | Place | Holds |
 |---|---|
 | `docs/` | this contract, the plan, the survey, the spike records |
-| `bugs/` | one directory per bug that upstream has not solved, the ledger, and the leads |
+| `bugs/` | one directory per bug that upstream has not solved, the list of them in `README.md`, the ledger, and the leads |
 | `internal/hardening/regression/` | one test per bug upstream has solved |
 | `internal/hardening/simulation/` | the simulator: the host, the guest apps, the seeds |
 | `internal/hardening/property/` | property tests through the public API |
@@ -54,6 +54,8 @@ Everything the fork adds has a place that says what it is.
 | `internal/hardening/benchmark/` | benchmarks and allocation budgets |
 | `internal/hardening/vet/` | the fork's analyzers |
 | `internal/hardening/leads/`, `internal/hardening/leadspage/` | the leads as data and the program that writes their page |
+| `internal/hardening/ledger/`, `internal/hardening/bugspage/` | the ledger's reader and the program that writes the list of bugs |
+| `internal/hardening/knownbugs/` | one constant per unsolved bug that a test has to step around |
 
 Go lets only a test in a package's own directory reach its unexported
 code, and lets only code under `basicwidget/` import
@@ -153,7 +155,9 @@ A bug's directory holds:
   app and a host that drives it. A **test** is for code that Go lets
   nothing outside its package reach: one test file, whose tests start
   with `TestRepro`, to be placed in that package and run with
-  `go test`.
+  `go test`. Its directory holds a `go.mod` too, with nothing in it but
+  a name, so that the fork's own build does not take the file for one
+  of its packages.
 
 A reproduction exits with a failure status and prints its signature
 when the bug shows, and exits with success when it does not. A panic is
@@ -169,6 +173,19 @@ holds as unsolved reproduce. One that stops reproducing after a sync
 fails the test until it is moved to solved, and from then on its
 regression test must pass forever. The same test holds each page to the
 code beside it, byte for byte.
+
+`bugs/README.md` is the list to read: every unsolved bug, the worst
+first, with a link to its page. It is written from the ledger by
+`go run ./internal/hardening/bugspage`, and a test fails when the two
+disagree.
+
+A fuzz or property test that meets an unsolved bug cannot keep failing,
+since the bar must pass and the fork does not fix bugs. It steps around
+the bug, and names it through a constant in
+`internal/hardening/knownbugs`. A test holds every such constant to an
+unsolved bug of the ledger. When the bug is solved the constant is
+deleted, the code that stepped around it no longer compiles, and the
+full check comes back.
 
 A lead becomes a bug only with a reproduction that fails on upstream.
 The leads live in `bugs/leads.json`, each with its state: `open`,
