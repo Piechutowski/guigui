@@ -177,9 +177,9 @@
   "line": 143,
   "kind": "nil-dereference",
   "scenario": "A RadioButton placed in the tree without going through RadioButtonGroup.SetValues panics in Draw (line 198) or on click, although WriteStateKey guards the nil case.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as a fact but it needs a documented precondition to be broken. The doc comment of the type (basicwidget/radiobutton.go:108) says: \"RadioButton should not be created directly. Use [RadioButtonGroup] instead.\" I checked every path through the group: SetValues sets the group on all buttons after SetLen (lines 87 to 90), WidgetSlice.At panics on a bad index before any button is returned, and a button dropped by a shrink keeps its non-nil group, so no button obtained through the public API as documented has a nil group. In one throwaway run (not kept, as the brief asks for no program here) a zero value RadioButton[string] added to the tree and laid out did panic with a nil pointer dereference at radiobutton.go:198 via RadioButtonGroup.SelectedIndex at line 48, so the survey read the code correctly."
  },
  {
   "id": "controls-15",
@@ -190,9 +190,9 @@
   "line": 321,
   "kind": "unbounded-growth",
   "scenario": "Pasting a million-digit number into a NumberInput without min/max parses it on every change, then value.String(), WriteBigInt and ValueString in Build each cost time and memory proportional to (or quadratic in) the digit count.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead describes the code correctly, apart from WriteBigInt, but what it describes is a missing size limit, not a failure, and I could not state an honest pass or fail condition for it. Reasons, each checked: 1. The result is right. After pasting 100000, 300000 and 1000000 digits the value has the expected bit length (332200, 996585, 3321935 for N+1 digits), one change event fires per edit, and the saturating getters behave as written. No panic, no wrong value, no hang. 2. Arbitrary size is the designed feature. NumberInput exposes SetValueBigInt, ValueBigInt, OnValueChangedBigInt, and min and max are optional (nil clears them). There is no documented bound to compare against, so any bound in a reproduction would be one I invented. 3. There is no amplification and no growth over time."
  },
  {
   "id": "controls-16",
@@ -632,9 +632,9 @@
   "line": 208,
   "kind": "Measure vs layout disagreement",
   "scenario": "Measure with FixedWidthConstraints(w) where w \u003c= Padding.Start+End (including 0): contentAlongSize clamps to 0 (line 284), so flexible items take intrinsic unit sizes and the across size is computed from those, while LayoutWidgets at the same width gives them 0.",
-  "state": "open",
+  "state": "struck",
   "bug": "",
-  "reason": ""
+  "reason": "Not reproduced. Tried with a probe program and found no wrong result that can be stated against a clear expectation. For widgets whose across size does not grow with their along size (wrapping text, fixed size boxes) the result at a fixed width at or below the padding is identical to what the library's own convention gives for zero sized items: two flexible wrapping texts with padding 8+8 measured (16,10) at width 16, and at width 17 the item that got 0 pixels was asked with unconstrained Constraints as well. The Measure versus LayoutWidgets disagreement the lead describes is therefore the library wide convention that a size of 0 means no constraint, not something specific to layout.go:208. The only difference I could produce needs a contrived pair: a widget whose height equals its fixed width next to a wider flexible sibling."
  },
  {
   "id": "layout-04",
@@ -684,9 +684,9 @@
   "line": 368,
   "kind": "range",
   "scenario": "WidgetWithPadding passes fixedWidth minus padding unclamped (widget.go:226); with padding wider than the constraint a LinearLayout.Measure echoes the negative width back as its along or across size.",
-  "state": "open",
+  "state": "struck",
   "bug": "",
-  "reason": ""
+  "reason": "Not reproduced. The lead's statement is true but I could not turn it into a wrong result. I ran the lead's own scenario: a widget whose Measure returns LinearLayout.Measure, wrapped in WidgetWithPadding with a padding of 8 on each side, measured with FixedWidthConstraints(10) and FixedHeightConstraints(10), for a horizontal and a vertical inner layout. The inner layout was given -6 and returned (-6,2) or (32,-6), and WidgetWithPadding added the padding back, so the padded widget returned (10,18) and (48,10): exactly the fixed size it was asked for, with no negative number reaching the caller. Parent LinearLayouts around it measured (10,18) and (48,10) and placed it at (0,0)-(10,18) and (0,0)-(48,10). The echo of the fixed dimension is what makes that outer result right; if LinearLayout.Measure clamped it to 0, WidgetWithPadding would answer 16 for a fixed width of 10."
  },
  {
   "id": "layout-08",
@@ -710,9 +710,9 @@
   "line": 146,
   "kind": "unchecked index",
   "scenario": "ItemBoundsAt(len(items)-1, ...) on an empty Items slice (pattern used at example/calc/main.go:175) indexes -1 and panics with a runtime index error; any index \u003e= len(Items) does the same.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead's fact is true, but it is the contract of an indexed accessor, not a runtime defect. I confirmed it with a throwaway probe against upstream 00a8a2c3be0a (then deleted, since this verdict carries no program): a valid index returns the right rectangle; ItemBoundsAt(len(Items)-1) on empty Items panics with 'index out of range [-1]'; index 1 on one item panics with 'index out of range [1] with length 1'; and index 5 on a one item layout, right after an eight item layout had grown the pooled slice, also panics with 'index out of range [5] with length 1' and returns no stale data. So every out of range index stops at once with Go's standard message, which names the bad index and the length. This is the same behaviour as indexing a slice, and the same as the library's own WidgetSlice.At (widgetslice.go:20), which also indexes without a check."
  },
  {
   "id": "layout-10",
@@ -918,9 +918,9 @@
   "line": 821,
   "kind": "resource retention",
   "scenario": "backgroundCache is allocated at the popup's background size on first Draw and only deallocated when the bounds grow beyond it; closing the popup or removing it from the tree keeps an app-sized ebiten.Image per popup that was ever shown blurred.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead reads the code correctly, but it describes a deliberate cache, not a failure at run time. I wrote no program. Three reasons. First, the retention is bounded: one image per Popup value, at the largest background bounds that popup was drawn at, and it is reused on the next open, so opening and closing many times does not grow memory. Second, it is the library's own pattern for every cached image: widgetState.ensureOffscreen (widgetstate.go:275-289) and roundedCornerWidgetCorners.copyCorners (basicwidget/roundedcornerwidget.go:86-97) keep their image the same way and release it only when the size no longer fits."
  },
  {
   "id": "overlays-15",
@@ -996,9 +996,9 @@
   "line": 118,
   "kind": "blocking",
   "scenario": "With an unresponsive X selection owner each poll can spend 2 s per convert (TARGETS, TIMESTAMP, three formats) and a JS promise may never settle; a second Write in that window finds the 1-slot channel full and returns 'clipboard: timeout' after stalling the UI goroutine.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as a description, and I confirmed it once with a throwaway check (removed, not a reproduction): with an X selection owner that never answers, the first Write returned nil in 5 microseconds, and each later Write took 100 ms and returned \"clipboard: timeout\" until the 2 s read timeout passed; Read kept the first contents. But this is the behaviour the code was written to have, not a runtime defect. The 100 ms bound and the error are explicit at clipboard.go:118-119, the wait is bounded, the failure is returned to the caller, and the only caller in the library handles it (basicwidget/internal/textwidget/richclipboard.go:49 logs it and reports the copy as failed). The comment at clipboard.go:84 (\"Drain the writes so that Write never times out on the channel\") shows the author knows the timeout exists."
  },
  {
   "id": "platform-and-drawing-05",
@@ -1516,9 +1516,9 @@
   "line": 39,
   "kind": "division-by-zero",
   "scenario": "With SetTPS(5) or SyncWithFPS, popupMaxOpeningCount() is 0: Tick sets showing, then clears it at once because openingCount == 0 == max (line 572), so IsOpen() stays false after the open event fired. The popup stays in openPopups forever and openingRate (line 266) computes 0/0. popup_test.go only runs at the default TPS.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "Duplicate of overlays-01. The defect is real, and it is the same defect, at the same lines (basicwidget/popup.go:39, 572, 266), that lead overlays-01 describes. That lead belongs to another group, and its stage (stage/overlays-01, bug name popup_never_opens_tps_below_ten) already holds a page and a program for it, using SetTPS(SyncWithFPS). One defect should have one page, so I add none here, and this lead should share whatever is decided for overlays-01. I did confirm this lead's own scenario independently before deciding: a throwaway program with one basicwidget.Popup, SetOpen(true) on tick 2 and IsOpen() read on tick 12, run under xvfb. It printed IsOpen() true at TPS 60 and 10, and false at TPS 5 (three runs), 9 and -1; the output is in outputExcerpt. I removed that program from the stage afterwards, since the verdict carries no reproduction."
  },
  {
   "id": "tests-and-examples-05",
@@ -1581,9 +1581,9 @@
   "line": 473,
   "kind": "weak-test",
   "scenario": "The comment says the selection becomes the anchor (1), but SetMultiSelection keeps the smallest selected index (abstractlist.go:94-95). The selection is {1,2,3,4,6}, so both rules give 1 and the test passes under either.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as written, but it is a weak test plus a test comment that disagrees with the code, not a runtime defect of the library. The library does what its own code comment says (abstractlist.go:94, \"Keep the smallest index\"), and it does so the same way in selectItemsByIndices (abstractlist.go:253-257). None of the public SetMultiSelection methods on List, Table or SegmentedControl has a doc comment, so no documented contract promises that the anchor is kept. Only the test comment at abstractlist_test.go:472 says \"anchor\", and the test data cannot tell the two rules apart because the anchor and the smallest selected index are both 1. The other SetMultiSelection(false) check with more than one item selected (abstractlist_test.go:113, selection {0,3}, anchor 0) has the same blind spot."
  },
  {
   "id": "tests-and-examples-10",
@@ -1633,9 +1633,9 @@
   "line": 249,
   "kind": "shared-global-state",
   "scenario": "LastMeasuredLineLenForTest reads theLayoutCache.lastMeasured; richclipboard tests swap package-level clipboard functions; popup tests mutate openPopups and read ebiten.TPS(). Adding t.Parallel, or a fuzz target in the same package that touches these globals, can break them.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true as a description, but it is a note about how the tests are written, not a runtime defect of the library, so I wrote no program. The failure it names is hypothetical: it needs someone to add t.Parallel or a new fuzz target touching the same globals. At upstream 00a8a2c3be0a there is no t.Parallel call anywhere in the repository, and the only fuzz target (basicwidget/internal/piecetable/piecetable_fuzz_test.go:257) is in another package and touches none of these globals. I checked that the present tests do not already depend on order: from the upstream clone, `go test -count=2 -shuffle=on ./basicwidget/internal/textutil/ ./basicwidget/internal/textwidget/` passed, and `go test -count=2 -shuffle=on -run Popup ./basicwidget/` passed three times in a row."
  },
  {
   "id": "tests-and-examples-14",
@@ -1646,9 +1646,9 @@
   "line": 130,
   "kind": "untested-path",
   "scenario": "Without a game loop ebiten.Tick() stays 0, so cur == lastEvictTick (both 0) returns before the sweep. theLayoutCache and theSegmentCache only grow in a test process, and eviction is covered only through the injected-clock test handles.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead is true, and it is a note about test coverage, not a runtime defect. I checked the fact with a scratch test placed in the package through Go's overlay (removed afterwards): under go test ebiten.Tick() was 0, and after 2000 distinct wrapped lines went through CachedVisualLineCount both real caches held 2000 entries, past their soft limits of 256 and 512. Nothing fails: every entry was used at tick 0, so by the documented soft limit rule it is still alive, and the process ends with the test. The eviction code path itself is covered through the injected-clock handles; only the two package-level instances never run it under go test. It is the same observation as text-engine-04, which I also judged not a defect, so there is nothing to mark as a duplicate of a reproduction. No program written."
  },
  {
   "id": "tests-and-examples-15",
@@ -1724,9 +1724,9 @@
   "line": 130,
   "kind": "unbounded growth",
   "scenario": "lastEvictTick starts at 0 and the sweep is skipped when cur == lastEvictTick, so with ebiten.Tick() stuck at 0 (tests, headless tools, a simulator that does not drive the Ebitengine tick) both theLayoutCache and theSegmentCache (segmentcache.go:213) grow without bound; even with ticks, anything touched in the last 60 ticks is kept regardless of count.",
-  "state": "open",
+  "state": "note",
   "bug": "",
-  "reason": ""
+  "reason": "The lead describes the code correctly, but it is not a runtime defect. (1) Ebitengine increments the tick after every game.Update (ebiten internal/ui/context.go:244, and ui_vmguest_desktop.go:855 for a headless guest), and guigui.Run always runs under that loop, so an app cannot lay out text while the tick stands still. (2) Keeping every entry used within the last 60 ticks, even past the limit, is the documented design: the limits are named soft limits and the comments at layoutcache.go:16 to 18 and 45 to 48 and segmentcache.go:54 to 56 say the cache may grow beyond them to hold the active working set. (3) I tried the two clockless cases. Under go test a scratch overlay test showed Tick 0 and 2000 entries in each real cache, which is the test-process note of tests-and-examples-14."
  },
  {
   "id": "text-engine-05",
